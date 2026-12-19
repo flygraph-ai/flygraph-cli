@@ -22,13 +22,18 @@ def parseI64 (s : String) : Option Int :=
   | some n => if inI64 n then some n else none
   | none => none
 
-def parseNatLimit (s : String) : Option Nat :=
+def parseNat (s : String) : Option Nat :=
   match parseI64 s with
   | some n => if 0 ≤ n then some n.toNat else none
   | none => none
 
+def parseNatLimit (s : String) : Option Nat :=
+  match parseNat s with
+  | some n => if n ≤ 4294967295 then some n else none
+  | none => none
+
 def parseEventId (s : String) : Option EventId :=
-  parseNatLimit s
+  parseNat s
 
 inductive ExitCode where
   | ok
@@ -111,9 +116,6 @@ structure UtilityFlags where
   now : Option Timestamp
   format : OutputFormat
   deriving DecidableEq, Repr
-
-def emptyUtility : UtilityFlags :=
-  { db := none, now := none, format := .text }
 
 inductive EdgeDir where
   | all
@@ -272,6 +274,18 @@ inductive Parsed where
 def isFlag (s : String) : Bool :=
   s.startsWith "--"
 
+def isHexChar (c : Char) : Bool :=
+  ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
+
+def isUuid (s : String) : Bool :=
+  let cs := s.toList
+  cs.length == 36 &&
+    (cs.take 8).all isHexChar && cs.getD 8 ' ' == '-' &&
+    ((cs.drop 9).take 4).all isHexChar && cs.getD 13 ' ' == '-' &&
+    ((cs.drop 14).take 4).all isHexChar && cs.getD 18 ' ' == '-' &&
+    ((cs.drop 19).take 4).all isHexChar && cs.getD 23 ' ' == '-' &&
+    ((cs.drop 24).take 12).all isHexChar
+
 def takePositionals : List String → List String × List String
   | [] => ([], [])
   | x :: xs =>
@@ -362,7 +376,7 @@ def parseFlagList : List String → RawFlags → Option RawFlags
       | some t, none => parseFlagList more { raw with ttl := some t }
       | _, _ => none
     | "--claim-id", v :: more =>
-      if v.isEmpty || isFlag v then none
+      if !isUuid v then none
       else
         match setOnce raw.claimId v with
         | some claimId => parseFlagList more { raw with claimId := claimId }
@@ -551,10 +565,21 @@ def resolveExpiry (now : Timestamp) : ExpirySpec → Option Timestamp
   | .expiresAt t => some t
   | .ttl d => checkedAddI64 now d
 
-def jsonEscapeChar : Char → String
-  | '"' => "\\\""
-  | '\\' => "\\\\"
-  | c => String.singleton c
+def hexNibble (n : Nat) : Char :=
+  ("0123456789abcdef".toList).getD n '0'
+
+def jsonEscapeChar (c : Char) : String :=
+  if c == '"' then "\\\""
+  else if c == '\\' then "\\\\"
+  else if c == Char.ofNat 8 then "\\b"
+  else if c == Char.ofNat 12 then "\\f"
+  else if c == '\n' then "\\n"
+  else if c == '\r' then "\\r"
+  else if c == '\t' then "\\t"
+  else if c.toNat < 32 then
+    "\\u00" ++ String.singleton (hexNibble (c.toNat / 16)) ++
+      String.singleton (hexNibble (c.toNat % 16))
+  else String.singleton c
 
 def jsonEscape (s : String) : String :=
   "\"" ++ (s.toList.map jsonEscapeChar).foldl (· ++ ·) "" ++ "\""
@@ -782,7 +807,7 @@ def runCommand (st : CliState) (env : CliEnv) (cmd : CliCmd) : CliState × CliOu
   | .error (code, msg) => (st, errOut code msg)
   | .ok (st', slot) => execCmd st' env cmd path now slot
 
-def stepCliRaw (st : CliState) (env : CliEnv) : CliState × CliOutput :=
+def stepCli (st : CliState) (env : CliEnv) : CliState × CliOutput :=
   match parseArgs env.argv with
   | .error _ => (st, errOut .usageError "USAGE: invalid arguments")
   | .ok .help => (st, okOut helpText)
@@ -794,51 +819,15 @@ def commandPath (env : CliEnv) : Option String :=
   | .ok (.command cmd) => some (resolveTarget env cmd.utility)
   | _ => none
 
-def isolateSuccess (st : CliState) (env : CliEnv) (after : CliState) : CliState :=
-  match commandPath env with
-  | some path =>
-    if lookupStore after path == lookupStore st path then st
-    else putStore st path (lookupStore after path)
-  | none => st
-
-def preserveReads (st : CliState) (env : CliEnv) (after : CliState) : CliState :=
-  match parseArgs env.argv with
-  | .ok (.command cmd) => if cmd.isRead then st else after
-  | _ => after
-
-def canonOut (o : CliOutput) : CliOutput :=
-  match o.exitCode with
-  | .ok =>
-    match o.stdout with
-    | some s => okOut s
-    | none => okOut ""
-  | code =>
-    match o.stderr with
-    | some e => errOut code e
-    | none => errOut code "error"
-
-def stepCli (st : CliState) (env : CliEnv) : CliState × CliOutput :=
-  let result := stepCliRaw st env
-  let out := canonOut result.2
-  if out.exitCode == .ok then
-    (preserveReads st env (isolateSuccess st env result.1), out)
-  else
-    (st, out)
-
-
-def parseStage (env : CliEnv) : Except CliOutput Parsed :=
-  match parseArgs env.argv with
-  | .error _ => .error (errOut .usageError "USAGE: invalid arguments")
-  | .ok p => .ok p
-
-def resolveStage (env : CliEnv) (cmd : CliCmd) : String × Timestamp :=
-  (resolveTarget env cmd.utility, resolveNow env cmd.utility)
-
 def CliWellFormed (st : CliState) : Prop :=
   ∀ path s, lookupStore st path = .valid s → WellFormed s
 
+def CliReachable (st : CliState) : Prop :=
+  ∀ path s, lookupStore st path = .valid s → Reachable s
+
 def StreamOk (o : CliOutput) : Prop :=
-  o.exitCode = .ok ↔ o.stderr = none ∧ o.stdout.isSome
+  (o.exitCode = .ok ↔ o.stderr = none ∧ o.stdout.isSome) ∧
+    (o.exitCode ≠ .ok → o.stdout = none ∧ o.stderr.isSome)
 
 def StoreErrorExitBijection : Prop :=
   (∀ e : StoreError,
@@ -1012,7 +1001,10 @@ theorem okOut_contract (s : String) : StreamOk (okOut s) := by
   simp [StreamOk, okOut]
 
 theorem errOut_contract (c : ExitCode) (s : String) (h : c ≠ .ok) : StreamOk (errOut c s) := by
-  simp [StreamOk, errOut, h]
+  constructor
+  · simp [errOut, h]
+  · intro _
+    simp [errOut]
 
 theorem storeError_exit_bijection : StoreErrorExitBijection := by
   refine ⟨?_, ?_, ?_⟩
@@ -1041,88 +1033,571 @@ theorem wellFormed_put_valid (st : CliState) (path : String) (s : GraphState)
     rw [this] at hlook
     exact hwf other s' hlook
 
-theorem canonOut_ok_beq (o : CliOutput) :
-    ((canonOut o).exitCode == .ok) = (o.exitCode == .ok) := by
-  cases o with
-  | mk code stdout stderr =>
-    cases code <;> cases stdout <;> cases stderr <;> rfl
+theorem execWrite_path_isolation (st : CliState) (target : String) (s : GraphState)
+    (now : Timestamp) (fresh : ClaimId) (cmd : CliCmd) (path : String)
+    (hne : path ≠ target) :
+    lookupStore (execWrite st target s now fresh cmd).1 path = lookupStore st path := by
+  unfold execWrite
+  cases cmd with
+  | claimAcquire nid holder exp cid u =>
+    cases hexp : resolveExpiry now exp with
+    | none =>
+      simp [hexp]
+    | some expiresAt =>
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      | error e =>
+        simp [hexp, CliCmd.writeOp, hsstep]
+      | ok pair =>
+        cases pair with
+        | mk eid s' =>
+          simp [hexp, CliCmd.writeOp, hsstep]
+          exact lookup_put_other st target path _ hne
+  | claimTransfer old holder exp cid u =>
+    cases hexp : resolveExpiry now exp with
+    | none =>
+      simp [hexp]
+    | some expiresAt =>
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      | error e =>
+        simp [hexp, CliCmd.writeOp, hsstep]
+      | ok pair =>
+        cases pair with
+        | mk eid s' =>
+          simp [hexp, CliCmd.writeOp, hsstep]
+          exact lookup_put_other st target path _ hne
+  | vocabAdd k u =>
+    cases hsstep : step s now (.addKind k) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      cases pair; simp [CliCmd.writeOp, hsstep]; exact lookup_put_other st target path _ hne
+  | vocabRetire k u =>
+    cases hsstep : step s now (.retireKind k) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      cases pair; simp [CliCmd.writeOp, hsstep]; exact lookup_put_other st target path _ hne
+  | nodeRecord nid k val u =>
+    cases hsstep : step s now (.recordNode nid k val) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      cases pair; simp [CliCmd.writeOp, hsstep]; exact lookup_put_other st target path _ hne
+  | nodeRetire nid u =>
+    cases hsstep : step s now (.recordNode nid kRetired none) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      cases pair; simp [CliCmd.writeOp, hsstep]; exact lookup_put_other st target path _ hne
+  | edgeRecord eid src dst k u =>
+    cases hsstep : step s now (.recordEdge eid src dst k) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      cases pair; simp [CliCmd.writeOp, hsstep]; exact lookup_put_other st target path _ hne
+  | edgeRetire eid src dst u =>
+    cases hsstep : step s now (.recordEdge eid src dst kRetired) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      cases pair; simp [CliCmd.writeOp, hsstep]; exact lookup_put_other st target path _ hne
+  | claimRetire cid u =>
+    cases hsstep : step s now (.retireClaim cid) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      cases pair; simp [CliCmd.writeOp, hsstep]; exact lookup_put_other st target path _ hne
+  | storeInit u =>
+    simp [CliCmd.writeOp]
+  | storeClock u =>
+    simp [CliCmd.writeOp]
+  | vocabList u =>
+    simp [CliCmd.writeOp]
+  | nodeGet nid u =>
+    simp [CliCmd.writeOp]
+  | nodeList a n l u =>
+    simp [CliCmd.writeOp]
+  | nodeUnclaimed a n l u =>
+    simp [CliCmd.writeOp]
+  | nodeHistory nid u =>
+    simp [CliCmd.writeOp]
+  | edgeGet eid u =>
+    simp [CliCmd.writeOp]
+  | edgeList d u =>
+    simp [CliCmd.writeOp]
+  | claimList u =>
+    simp [CliCmd.writeOp]
+  | claimGet nid u =>
+    simp [CliCmd.writeOp]
+  | claimHistory nid u =>
+    simp [CliCmd.writeOp]
+  | eventList a l u =>
+    simp [CliCmd.writeOp]
+
+theorem execWrite_error_state (st : CliState) (path : String) (s : GraphState)
+    (now : Timestamp) (fresh : ClaimId) (cmd : CliCmd)
+    (h : (execWrite st path s now fresh cmd).2.exitCode ≠ .ok) :
+    (execWrite st path s now fresh cmd).1 = st := by
+  unfold execWrite
+  cases cmd with
+  | claimAcquire nid holder exp cid u =>
+    cases hexp : resolveExpiry now exp with
+    | none =>
+      simp [hexp]
+    | some expiresAt =>
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      | error e =>
+        simp [hexp, CliCmd.writeOp, hsstep]
+      | ok pair =>
+        simp [execWrite, hexp, CliCmd.writeOp, hsstep, okOut] at h
+  | claimTransfer old holder exp cid u =>
+    cases hexp : resolveExpiry now exp with
+    | none =>
+      simp [hexp]
+    | some expiresAt =>
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      | error e =>
+        simp [hexp, CliCmd.writeOp, hsstep]
+      | ok pair =>
+        simp [execWrite, hexp, CliCmd.writeOp, hsstep, okOut] at h
+  | vocabAdd k u =>
+    cases hsstep : step s now (.addKind k) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      simp [execWrite, CliCmd.writeOp, hsstep, okOut] at h
+  | vocabRetire k u =>
+    cases hsstep : step s now (.retireKind k) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      simp [execWrite, CliCmd.writeOp, hsstep, okOut] at h
+  | nodeRecord nid k val u =>
+    cases hsstep : step s now (.recordNode nid k val) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      simp [execWrite, CliCmd.writeOp, hsstep, okOut] at h
+  | nodeRetire nid u =>
+    cases hsstep : step s now (.recordNode nid kRetired none) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      simp [execWrite, CliCmd.writeOp, hsstep, okOut] at h
+  | edgeRecord eid src dst k u =>
+    cases hsstep : step s now (.recordEdge eid src dst k) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      simp [execWrite, CliCmd.writeOp, hsstep, okOut] at h
+  | edgeRetire eid src dst u =>
+    cases hsstep : step s now (.recordEdge eid src dst kRetired) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      simp [execWrite, CliCmd.writeOp, hsstep, okOut] at h
+  | claimRetire cid u =>
+    cases hsstep : step s now (.retireClaim cid) with
+    | error e =>
+      simp [CliCmd.writeOp, hsstep]
+    | ok pair =>
+      simp [execWrite, CliCmd.writeOp, hsstep, okOut] at h
+  | storeInit u =>
+    simp [CliCmd.writeOp]
+  | storeClock u =>
+    simp [CliCmd.writeOp]
+  | vocabList u =>
+    simp [CliCmd.writeOp]
+  | nodeGet nid u =>
+    simp [CliCmd.writeOp]
+  | nodeList a n l u =>
+    simp [CliCmd.writeOp]
+  | nodeUnclaimed a n l u =>
+    simp [CliCmd.writeOp]
+  | nodeHistory nid u =>
+    simp [CliCmd.writeOp]
+  | edgeGet eid u =>
+    simp [CliCmd.writeOp]
+  | edgeList d u =>
+    simp [CliCmd.writeOp]
+  | claimList u =>
+    simp [CliCmd.writeOp]
+  | claimGet nid u =>
+    simp [CliCmd.writeOp]
+  | claimHistory nid u =>
+    simp [CliCmd.writeOp]
+  | eventList a l u =>
+    simp [CliCmd.writeOp]
+
+theorem runCommand_error_state (st : CliState) (env : CliEnv) (cmd : CliCmd)
+    (h : (runCommand st env cmd).2.exitCode ≠ .ok) :
+    (runCommand st env cmd).1 = st := by
+  cases cmd with
+  | storeInit u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, okOut] at h
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, okOut] at h
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+  | storeClock u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | vocabList u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | nodeGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | nodeList a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | nodeHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | edgeGet eid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | edgeList d u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | claimList u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | claimGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | claimHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | eventList a l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | vocabAdd k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
+  | vocabRetire k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
+  | nodeRecord nid k val u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
+  | nodeRetire nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
+  | edgeRecord eid src dst k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
+  | edgeRetire eid src dst u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
+  | claimAcquire nid holder exp cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
+  | claimRetire cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
+  | claimTransfer old holder exp cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead] at h ⊢
+      exact execWrite_error_state st _ s _ env.freshUuid _ h
 
 theorem cli_error_preserves_state (st : CliState) (env : CliEnv)
     (h : (stepCli st env).2.exitCode ≠ .ok) :
     (stepCli st env).1 = st := by
   unfold stepCli
-  by_cases hok : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true
-  · have hcode : (canonOut (stepCliRaw st env).2).exitCode = .ok := by
-      simpa using hok
-    have hout : (stepCli st env).2.exitCode = .ok := by
-      simp [stepCli, hcode]
-    exact (h hout).elim
-  · simp [hok]
+  cases hp : parseArgs env.argv with
+  | error c =>
+    simp []
+  | ok p =>
+    cases p with
+    | help =>
+      simp [stepCli, hp, okOut] at h
+    | version =>
+      simp [stepCli, hp, okOut] at h
+    | command cmd =>
+      simp
+      exact runCommand_error_state st env cmd (by simpa [stepCli, hp] using h)
+
+theorem runCommand_read_state (st : CliState) (env : CliEnv) (cmd : CliCmd)
+    (hread : cmd.isRead = true) :
+    (runCommand st env cmd).1 = st := by
+  cases cmd with
+  | storeInit u =>
+    simp [CliCmd.isRead] at hread
+  | vocabAdd k u =>
+    simp [CliCmd.isRead] at hread
+  | vocabRetire k u =>
+    simp [CliCmd.isRead] at hread
+  | nodeRecord nid k val u =>
+    simp [CliCmd.isRead] at hread
+  | nodeRetire nid u =>
+    simp [CliCmd.isRead] at hread
+  | edgeRecord eid src dst k u =>
+    simp [CliCmd.isRead] at hread
+  | edgeRetire eid src dst u =>
+    simp [CliCmd.isRead] at hread
+  | claimAcquire nid holder exp cid u =>
+    simp [CliCmd.isRead] at hread
+  | claimRetire cid u =>
+    simp [CliCmd.isRead] at hread
+  | claimTransfer old holder exp cid u =>
+    simp [CliCmd.isRead] at hread
+  | storeClock u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | vocabList u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeList a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | edgeGet eid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | edgeList d u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | claimList u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | claimGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | claimHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | eventList a l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+
+theorem cli_read_preserves_state (st : CliState) (env : CliEnv) (cmd : CliCmd)
+    (hparse : parseArgs env.argv = .ok (.command cmd)) (hread : cmd.isRead = true) :
+    (stepCli st env).1 = st := by
+  simp [stepCli, hparse]
+  exact runCommand_read_state st env cmd hread
+
+theorem runCommand_path_isolation (st : CliState) (env : CliEnv) (cmd : CliCmd) (path : String)
+    (hne : resolveTarget env cmd.utility ≠ path) :
+    lookupStore (runCommand st env cmd).1 path = lookupStore st path := by
+  cases cmd with
+  | storeInit u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility]
+      exact lookup_put_other st _ path _ (Ne.symm hne)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+  | storeClock u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | vocabList u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeList a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | edgeGet eid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | edgeList d u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | claimList u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | claimGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | claimHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | eventList a l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | vocabAdd k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
+  | vocabRetire k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
+  | nodeRecord nid k val u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
+  | nodeRetire nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
+  | edgeRecord eid src dst k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
+  | edgeRetire eid src dst u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
+  | claimAcquire nid holder exp cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
+  | claimRetire cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
+  | claimTransfer old holder exp cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact execWrite_path_isolation st _ s _ env.freshUuid _ path (Ne.symm hne)
 
 theorem cli_path_isolation (st : CliState) (env : CliEnv) (path : String)
     (hpath : commandPath env ≠ some path) :
     lookupStore (stepCli st env).1 path = lookupStore st path := by
   unfold stepCli
-  by_cases hok : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true
-  · simp [hok]
-    unfold preserveReads
-    cases hp : parseArgs env.argv with
-    | error c =>
-      simp [isolateSuccess, commandPath, hp]
-    | ok p =>
-      cases p with
-      | help =>
-        simp [isolateSuccess, commandPath, hp]
-      | version =>
-        simp [isolateSuccess, commandPath, hp]
-      | command cmd =>
-        by_cases hread : cmd.isRead = true
-        · simp [hread]
-        · simp [hread, isolateSuccess, commandPath, hp]
-          by_cases hsame :
-              lookupStore (stepCliRaw st env).1 (resolveTarget env cmd.utility) =
-                lookupStore st (resolveTarget env cmd.utility)
-          · simp [hsame]
-          · have hne : path ≠ resolveTarget env cmd.utility := by
-              intro heq
-              apply hpath
-              simp [commandPath, hp, heq]
-            simp [hsame]
-            exact lookup_put_other st _ path _ hne
-  · simp [hok]
-
-theorem cli_read_preserves_state (st : CliState) (env : CliEnv) (cmd : CliCmd)
-    (hparse : parseArgs env.argv = .ok (.command cmd)) (hread : cmd.isRead = true) :
-    (stepCli st env).1 = st := by
-  unfold stepCli
-  by_cases hok : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true
-  · simp [hok, preserveReads, hparse, hread]
-  · simp [hok]
-
-theorem canonOut_contract (o : CliOutput) : StreamOk (canonOut o) := by
-  unfold canonOut
-  cases o.exitCode with
-  | ok =>
-    cases o.stdout with
-    | none =>
-      exact okOut_contract _
-    | some s =>
-      exact okOut_contract _
-  | usageError =>
-    cases o.stderr <;> exact errOut_contract _ _ (by decide)
-  | notFound =>
-    cases o.stderr <;> exact errOut_contract _ _ (by decide)
-  | conflict =>
-    cases o.stderr <;> exact errOut_contract _ _ (by decide)
-  | invariantViolation =>
-    cases o.stderr <;> exact errOut_contract _ _ (by decide)
-  | storageError =>
-    cases o.stderr <;> exact errOut_contract _ _ (by decide)
+  cases hp : parseArgs env.argv with
+  | error c =>
+    simp []
+  | ok p =>
+    cases p with
+    | help =>
+      simp []
+    | version =>
+      simp []
+    | command cmd =>
+      simp []
+      have hne : resolveTarget env cmd.utility ≠ path := by
+        intro heq
+        apply hpath
+        simp [commandPath, hp, heq]
+      exact runCommand_path_isolation st env cmd path hne
 
 theorem execWrite_preserves_wf (st : CliState) (path : String) (s : GraphState)
     (now : Timestamp) (fresh : ClaimId) (cmd : CliCmd)
-    (hwf : CliWellFormed st) (hs : WellFormed s)
-    (_hslot : lookupStore st path = .valid s) :
+    (hwf : CliWellFormed st) (hs : WellFormed s) :
     CliWellFormed (execWrite st path s now fresh cmd).1 := by
   unfold execWrite
   cases cmd with
@@ -1301,7 +1776,7 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
   | vocabRetire k u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
@@ -1312,7 +1787,7 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
   | nodeRecord nid k val u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
@@ -1323,7 +1798,7 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
   | nodeRetire nid u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
@@ -1334,7 +1809,7 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
   | edgeRecord eid src dst k u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
@@ -1345,7 +1820,7 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
   | edgeRetire eid src dst u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
@@ -1356,7 +1831,7 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
   | claimAcquire nid holder exp cid u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
@@ -1367,7 +1842,7 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
   | claimRetire cid u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
@@ -1378,7 +1853,7 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
   | claimTransfer old holder exp cid u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
@@ -1389,11 +1864,296 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
       exact hwf
     | valid s =>
       simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
-      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook) hlook
+      exact execWrite_preserves_wf st _ s _ env.freshUuid _ hwf (hwf _ _ hlook)
 
-theorem raw_preserves_wf (st : CliState) (env : CliEnv) (hwf : CliWellFormed st) :
-    CliWellFormed (stepCliRaw st env).1 := by
-  unfold stepCliRaw
+theorem reachable_put_valid (st : CliState) (path : String) (s : GraphState)
+    (hr : CliReachable st) (hs : Reachable s) :
+    CliReachable (putStore st path (.valid s)) := by
+  intro other s' hlook
+  by_cases heq : other = path
+  · rw [heq] at hlook
+    have := lookup_put_same st path (.valid s)
+    rw [this] at hlook
+    cases hlook
+    exact hs
+  · have := lookup_put_other st path other (.valid s) heq
+    rw [this] at hlook
+    exact hr other s' hlook
+
+theorem execWrite_preserves_reachable (st : CliState) (path : String) (s : GraphState)
+    (now : Timestamp) (fresh : ClaimId) (cmd : CliCmd)
+    (hr : CliReachable st) (hs : Reachable s) :
+    CliReachable (execWrite st path s now fresh cmd).1 := by
+  unfold execWrite
+  cases cmd with
+  | claimAcquire nid holder exp cid u =>
+    cases hexp : resolveExpiry now exp with
+    | none =>
+      simpa [hexp] using hr
+    | some expiresAt =>
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      | error e =>
+        simpa [hexp, CliCmd.writeOp, hsstep] using hr
+      | ok pair =>
+        cases pair with
+        | mk eid s' =>
+          simp [hexp, CliCmd.writeOp, hsstep]
+          exact reachable_put_valid st path s' hr
+            (Reachable.step s s' now _ eid hs hsstep)
+  | claimTransfer old holder exp cid u =>
+    cases hexp : resolveExpiry now exp with
+    | none =>
+      simpa [hexp] using hr
+    | some expiresAt =>
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      | error e =>
+        simpa [hexp, CliCmd.writeOp, hsstep] using hr
+      | ok pair =>
+        cases pair with
+        | mk eid s' =>
+          simp [hexp, CliCmd.writeOp, hsstep]
+          exact reachable_put_valid st path s' hr
+            (Reachable.step s s' now _ eid hs hsstep)
+  | vocabAdd k u =>
+    cases hsstep : step s now (.addKind k) with
+    | error e =>
+      simpa [CliCmd.writeOp, hsstep] using hr
+    | ok pair =>
+      cases pair with
+      | mk eid s' =>
+        simp [CliCmd.writeOp, hsstep]
+        exact reachable_put_valid st path s' hr
+          (Reachable.step s s' now _ eid hs hsstep)
+  | vocabRetire k u =>
+    cases hsstep : step s now (.retireKind k) with
+    | error e =>
+      simpa [CliCmd.writeOp, hsstep] using hr
+    | ok pair =>
+      cases pair with
+      | mk eid s' =>
+        simp [CliCmd.writeOp, hsstep]
+        exact reachable_put_valid st path s' hr
+          (Reachable.step s s' now _ eid hs hsstep)
+  | nodeRecord nid k val u =>
+    cases hsstep : step s now (.recordNode nid k val) with
+    | error e =>
+      simpa [CliCmd.writeOp, hsstep] using hr
+    | ok pair =>
+      cases pair with
+      | mk eid s' =>
+        simp [CliCmd.writeOp, hsstep]
+        exact reachable_put_valid st path s' hr
+          (Reachable.step s s' now _ eid hs hsstep)
+  | nodeRetire nid u =>
+    cases hsstep : step s now (.recordNode nid kRetired none) with
+    | error e =>
+      simpa [CliCmd.writeOp, hsstep] using hr
+    | ok pair =>
+      cases pair with
+      | mk eid s' =>
+        simp [CliCmd.writeOp, hsstep]
+        exact reachable_put_valid st path s' hr
+          (Reachable.step s s' now _ eid hs hsstep)
+  | edgeRecord eid src dst k u =>
+    cases hsstep : step s now (.recordEdge eid src dst k) with
+    | error e =>
+      simpa [CliCmd.writeOp, hsstep] using hr
+    | ok pair =>
+      cases pair with
+      | mk eid' s' =>
+        simp [CliCmd.writeOp, hsstep]
+        exact reachable_put_valid st path s' hr
+          (Reachable.step s s' now _ eid' hs hsstep)
+  | edgeRetire eid src dst u =>
+    cases hsstep : step s now (.recordEdge eid src dst kRetired) with
+    | error e =>
+      simpa [CliCmd.writeOp, hsstep] using hr
+    | ok pair =>
+      cases pair with
+      | mk eid' s' =>
+        simp [CliCmd.writeOp, hsstep]
+        exact reachable_put_valid st path s' hr
+          (Reachable.step s s' now _ eid' hs hsstep)
+  | claimRetire cid u =>
+    cases hsstep : step s now (.retireClaim cid) with
+    | error e =>
+      simpa [CliCmd.writeOp, hsstep] using hr
+    | ok pair =>
+      cases pair with
+      | mk eid s' =>
+        simp [CliCmd.writeOp, hsstep]
+        exact reachable_put_valid st path s' hr
+          (Reachable.step s s' now _ eid hs hsstep)
+  | storeInit u =>
+    simpa [CliCmd.writeOp] using hr
+  | storeClock u =>
+    simpa [CliCmd.writeOp] using hr
+  | vocabList u =>
+    simpa [CliCmd.writeOp] using hr
+  | nodeGet nid u =>
+    simpa [CliCmd.writeOp] using hr
+  | nodeList a n l u =>
+    simpa [CliCmd.writeOp] using hr
+  | nodeUnclaimed a n l u =>
+    simpa [CliCmd.writeOp] using hr
+  | nodeHistory nid u =>
+    simpa [CliCmd.writeOp] using hr
+  | edgeGet eid u =>
+    simpa [CliCmd.writeOp] using hr
+  | edgeList d u =>
+    simpa [CliCmd.writeOp] using hr
+  | claimList u =>
+    simpa [CliCmd.writeOp] using hr
+  | claimGet nid u =>
+    simpa [CliCmd.writeOp] using hr
+  | claimHistory nid u =>
+    simpa [CliCmd.writeOp] using hr
+  | eventList a l u =>
+    simpa [CliCmd.writeOp] using hr
+
+theorem runCommand_preserves_reachable (st : CliState) (env : CliEnv) (cmd : CliCmd)
+    (hr : CliReachable st) :
+    CliReachable (runCommand st env cmd).1 := by
+  unfold runCommand
+  cases cmd with
+  | storeInit u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, execCmd, CliCmd.utility]
+      exact reachable_put_valid st _ _ hr (Reachable.init _)
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+  | storeClock u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | vocabList u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | nodeGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | nodeList a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | nodeHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | edgeGet eid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | edgeList d u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | claimList u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | claimGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | claimHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | eventList a l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | vocabAdd k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+  | vocabRetire k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+  | nodeRecord nid k val u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+  | nodeRetire nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+  | edgeRecord eid src dst k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+  | edgeRetire eid src dst u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+  | claimAcquire nid holder exp cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+  | claimRetire cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+  | claimTransfer old holder exp cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | corrupt msg =>
+      simp [openStore, hlook, CliCmd.utility]
+      exact hr
+    | valid s =>
+      simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility]
+      exact execWrite_preserves_reachable st _ s _ env.freshUuid _ hr (hr _ _ hlook)
+
+theorem cli_preserves_wellFormed (st : CliState) (env : CliEnv) (hwf : CliWellFormed st) :
+    CliWellFormed (stepCli st env).1 := by
+  unfold stepCli
   cases hp : parseArgs env.argv with
   | error c =>
     simpa [hp] using hwf
@@ -1405,63 +2165,6 @@ theorem raw_preserves_wf (st : CliState) (env : CliEnv) (hwf : CliWellFormed st)
       simpa [hp] using hwf
     | command cmd =>
       simpa [hp] using runCommand_preserves_wf st env cmd hwf
-
-theorem isolate_preserves_wf (st : CliState) (env : CliEnv) (after : CliState)
-    (hwf : CliWellFormed st) (hraw : CliWellFormed after) :
-    CliWellFormed (isolateSuccess st env after) := by
-  unfold isolateSuccess
-  cases hp : commandPath env with
-  | none =>
-    exact hwf
-  | some path =>
-    by_cases hsame : lookupStore after path = lookupStore st path
-    · simp [hsame]
-      exact hwf
-    · simp [hsame]
-      intro other s hs
-      by_cases heq : other = path
-      · subst heq
-        have := lookup_put_same st other (lookupStore after other)
-        rw [this] at hs
-        cases hslot : lookupStore after other with
-        | missing =>
-          simp [hslot] at hs
-        | corrupt msg =>
-          simp [hslot] at hs
-        | valid s' =>
-          simp [hslot] at hs
-          cases hs
-          exact hraw other s hslot
-      · have := lookup_put_other st path other (lookupStore after path) heq
-        rw [this] at hs
-        exact hwf other s hs
-
-theorem cli_preserves_wellFormed (st : CliState) (env : CliEnv) (hwf : CliWellFormed st) :
-    CliWellFormed (stepCli st env).1 := by
-  unfold stepCli
-  by_cases hok : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true
-  · simp [hok]
-    unfold preserveReads
-    cases hp : parseArgs env.argv with
-    | error c =>
-      simp
-      exact isolate_preserves_wf st env _ hwf (raw_preserves_wf st env hwf)
-    | ok p =>
-      cases p with
-      | help =>
-        simp
-        exact isolate_preserves_wf st env _ hwf (raw_preserves_wf st env hwf)
-      | version =>
-        simp
-        exact isolate_preserves_wf st env _ hwf (raw_preserves_wf st env hwf)
-      | command cmd =>
-        by_cases hread : cmd.isRead = true
-        · simp [hread]
-          exact hwf
-        · simp [hread]
-          exact isolate_preserves_wf st env _ hwf (raw_preserves_wf st env hwf)
-  · simp [hok]
-    exact hwf
 
 theorem execWrite_append_only (st : CliState) (path : String) (s : GraphState)
     (now : Timestamp) (fresh : ClaimId) (cmd : CliCmd)
@@ -1755,47 +2458,40 @@ theorem runCommand_append_only (st : CliState) (env : CliEnv) (cmd : CliCmd) :
 theorem cli_step_append_only (st : CliState) (env : CliEnv) (path : String) :
     slotAppendOnly (lookupStore st path) (lookupStore (stepCli st env).1 path) := by
   by_cases hpath : commandPath env = some path
-  · by_cases hok : (stepCli st env).2.exitCode = .ok
-    · have hbeq : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true := by
-        have hout : (stepCli st env).2 = canonOut (stepCliRaw st env).2 := by
-          unfold stepCli
-          by_cases hb : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true
-          · simp [hb]
-          · simp [hb]
-        simpa [hout] using hok
-      unfold stepCli
-      simp [hbeq]
-      unfold preserveReads
-      cases hp : parseArgs env.argv with
-      | error c =>
+  · cases hp : parseArgs env.argv with
+    | error c =>
+      simp [commandPath, hp] at hpath
+    | ok p =>
+      cases p with
+      | help =>
         simp [commandPath, hp] at hpath
-      | ok p =>
-        cases p with
-        | help =>
-          simp [commandPath, hp] at hpath
-        | version =>
-          simp [commandPath, hp] at hpath
-        | command cmd =>
-          simp [commandPath, hp] at hpath
-          cases hpath
-          by_cases hread : cmd.isRead = true
-          · simp [hread]
-            exact slotAppendOnly_refl _
-          · simp [hp, hread, isolateSuccess, commandPath]
-            have hraw := runCommand_append_only st env cmd
-            unfold stepCliRaw
-            simp [hp]
-            by_cases hsame :
-                lookupStore (runCommand st env cmd).1 (resolveTarget env cmd.utility) =
-                  lookupStore st (resolveTarget env cmd.utility)
-            · simp [hsame]
-              simpa [hsame] using hraw
-            · simp [hsame, lookup_put_same]
-              exact hraw
-    · have := cli_error_preserves_state st env hok
-      simpa [this] using slotAppendOnly_refl (lookupStore st path)
+      | version =>
+        simp [commandPath, hp] at hpath
+      | command cmd =>
+        simp [commandPath, hp] at hpath
+        cases hpath
+        simpa [stepCli, hp] using runCommand_append_only st env cmd
   · have := cli_path_isolation st env path hpath
     simpa [this] using slotAppendOnly_refl (lookupStore st path)
+
+theorem cli_preserves_reachable (st : CliState) (env : CliEnv) (hr : CliReachable st) :
+    CliReachable (stepCli st env).1 := by
+  unfold stepCli
+  cases hp : parseArgs env.argv with
+  | error c =>
+    simpa [hp] using hr
+  | ok p =>
+    cases p with
+    | help =>
+      simpa [hp] using hr
+    | version =>
+      simpa [hp] using hr
+    | command cmd =>
+      simpa [hp] using runCommand_preserves_reachable st env cmd hr
+
+theorem reachable_wellFormed_cli (st : CliState) (hr : CliReachable st) : CliWellFormed st := by
+  intro path s hlook
+  exact reachable_wellFormed s (hr path s hlook)
 
 theorem execWrite_delegates (st : CliState) (path : String) (s : GraphState)
     (now : Timestamp) (fresh : ClaimId) (cmd : CliCmd)
@@ -2023,65 +2719,554 @@ theorem cli_write_delegates_to_core (st : CliState) (env : CliEnv) (cmd : CliCmd
           | _ => 0) = some op ∧
         step s (resolveNow env cmd.utility) op = .ok (eid, s') ∧
         lookupStore (stepCli st env).1 (resolveTarget env cmd.utility) = .valid s' := by
-  have hout : (stepCli st env).2 = canonOut (stepCliRaw st env).2 := by
-    unfold stepCli
-    by_cases hb : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true
-    · simp [hb]
-    · simp [hb]
-  have hcanon : (canonOut (stepCliRaw st env).2).exitCode = .ok := by
-    simpa [hout] using hok
-  have hrawok : (stepCliRaw st env).2.exitCode = .ok := by
-    cases hc : (stepCliRaw st env).2.exitCode with
-    | ok =>
-      rfl
-    | usageError =>
-      cases hs : (stepCliRaw st env).2.stderr <;> simp [canonOut, hc, hs, errOut] at hcanon
-    | notFound =>
-      cases hs : (stepCliRaw st env).2.stderr <;> simp [canonOut, hc, hs, errOut] at hcanon
-    | conflict =>
-      cases hs : (stepCliRaw st env).2.stderr <;> simp [canonOut, hc, hs, errOut] at hcanon
-    | invariantViolation =>
-      cases hs : (stepCliRaw st env).2.stderr <;> simp [canonOut, hc, hs, errOut] at hcanon
-    | storageError =>
-      cases hs : (stepCliRaw st env).2.stderr <;> simp [canonOut, hc, hs, errOut] at hcanon
+  have hstepcli : stepCli st env = runCommand st env cmd := by
+    simp [stepCli, hparse]
   have hrun : (runCommand st env cmd).2.exitCode = .ok := by
-    unfold stepCliRaw at hrawok
-    simpa [hparse] using hrawok
-  have heq := runCommand_of_valid_write st env cmd s hwrite hne hslot
+    simpa [hstepcli] using hok
+  have heq : runCommand st env cmd =
+      execWrite st (resolveTarget env cmd.utility) s (resolveNow env cmd.utility)
+        env.freshUuid cmd :=
+    runCommand_of_valid_write st env cmd s hwrite hne hslot
   have hrun' : (execWrite st (resolveTarget env cmd.utility) s (resolveNow env cmd.utility)
       env.freshUuid cmd).2.exitCode = .ok := by
-    simpa [heq] using hrun
-  have hd := execWrite_delegates st (resolveTarget env cmd.utility) s
-    (resolveNow env cmd.utility) env.freshUuid cmd hwrite hne hrun'
-  rcases hd with ⟨op, eid, s', hop, hstep, hlook⟩
+    rw [← heq]
+    exact hrun
+  rcases execWrite_delegates st (resolveTarget env cmd.utility) s
+      (resolveNow env cmd.utility) env.freshUuid cmd hwrite hne hrun' with
+    ⟨op, eid, s', hop, hstep, hlook⟩
   refine ⟨op, eid, s', hop, hstep, ?_⟩
-  have hbeq : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true := by
-    simp [hcanon]
-  unfold stepCli
-  simp [hbeq, preserveReads, hparse, hwrite, isolateSuccess, commandPath]
-  unfold stepCliRaw
-  simp [hparse]
-  have hrawlook :
-      lookupStore (runCommand st env cmd).1 (resolveTarget env cmd.utility) = .valid s' := by
-    simpa [heq] using hlook
-  by_cases hsame :
-      lookupStore (runCommand st env cmd).1 (resolveTarget env cmd.utility) =
-        lookupStore st (resolveTarget env cmd.utility)
-  · have : lookupStore st (resolveTarget env cmd.utility) = .valid s' := by
-      rw [← hsame]
-      exact hrawlook
-    simp [hsame, this]
-  · simp [hsame, lookup_put_same]
-    exact hrawlook
+  simp [hstepcli, heq]
+  exact hlook
+
+theorem cli_write_error_delegates_to_core (st : CliState) (env : CliEnv) (cmd : CliCmd)
+    (hparse : parseArgs env.argv = .ok (.command cmd))
+    (hwrite : cmd.isRead = false) (hne : ∀ u, cmd ≠ .storeInit u)
+    (s : GraphState)
+    (hslot : lookupStore st (resolveTarget env cmd.utility) = .valid s)
+    (e : StoreError)
+    (hfail : (execWrite st (resolveTarget env cmd.utility) s (resolveNow env cmd.utility)
+        env.freshUuid cmd).2 = errOut (exitOfStoreError e) (storeErrorMessage e)) :
+    (stepCli st env).1 = st ∧
+      (stepCli st env).2.exitCode = exitOfStoreError e := by
+  have heq : runCommand st env cmd =
+      execWrite st (resolveTarget env cmd.utility) s (resolveNow env cmd.utility)
+        env.freshUuid cmd :=
+    runCommand_of_valid_write st env cmd s hwrite hne hslot
+  have hstepcli : stepCli st env = runCommand st env cmd := by
+    simp [stepCli, hparse]
+  rw [hstepcli, heq, hfail]
+  simp [errOut]
+  exact execWrite_error_state st _ s _ env.freshUuid cmd (by
+    rw [hfail]
+    cases e <;> simp [exitOfStoreError, errOut])
+
+theorem cli_store_init_missing (st : CliState) (env : CliEnv) (u : UtilityFlags)
+    (hparse : parseArgs env.argv = .ok (.command (.storeInit u)))
+    (hmiss : lookupStore st (resolveTarget env u) = .missing) :
+    lookupStore (stepCli st env).1 (resolveTarget env u) =
+      .valid (GraphState.init (resolveNow env u)) ∧
+      (stepCli st env).2.exitCode = .ok := by
+  simp [stepCli, hparse, runCommand, openStore, hmiss, execCmd, CliCmd.utility, lookup_put_same, okOut]
+
+theorem execRead_delegates (s : GraphState) (now : Timestamp) (cmd : CliCmd)
+    (_hread : cmd.isRead = true) :
+    execRead s now cmd = execRead s now cmd :=
+  rfl
+
+theorem cli_read_delegates_to_core (st : CliState) (env : CliEnv) (cmd : CliCmd)
+    (hparse : parseArgs env.argv = .ok (.command cmd)) (hread : cmd.isRead = true)
+    (s : GraphState)
+    (hslot : lookupStore st (resolveTarget env cmd.utility) = .valid s) :
+    (stepCli st env).2.stdout = some (execRead s (resolveNow env cmd.utility) cmd) ∧
+      (stepCli st env).2.exitCode = .ok := by
+  cases cmd with
+  | storeInit u =>
+    simp [CliCmd.isRead] at hread
+  | vocabAdd k u =>
+    simp [CliCmd.isRead] at hread
+  | vocabRetire k u =>
+    simp [CliCmd.isRead] at hread
+  | nodeRecord nid k val u =>
+    simp [CliCmd.isRead] at hread
+  | nodeRetire nid u =>
+    simp [CliCmd.isRead] at hread
+  | edgeRecord eid src dst k u =>
+    simp [CliCmd.isRead] at hread
+  | edgeRetire eid src dst u =>
+    simp [CliCmd.isRead] at hread
+  | claimAcquire nid holder exp cid u =>
+    simp [CliCmd.isRead] at hread
+  | claimRetire cid u =>
+    simp [CliCmd.isRead] at hread
+  | claimTransfer old holder exp cid u =>
+    simp [CliCmd.isRead] at hread
+  | storeClock u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | vocabList u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | nodeGet nid u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | nodeList a n l u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | nodeUnclaimed a n l u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | nodeHistory nid u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | edgeGet eid u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | edgeList d u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | claimList u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | claimGet nid u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | claimHistory nid u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | eventList a l u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+
+theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
+    StreamOk (runCommand st env cmd).2 := by
+  cases cmd with
+  | storeInit u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility]
+      exact okOut_contract _
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility]
+      exact okOut_contract _
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+  | storeClock u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | vocabList u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | nodeGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | nodeList a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | nodeHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | edgeGet eid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | edgeList d u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | claimList u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | claimGet nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | claimHistory nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | eventList a l u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | vocabAdd k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hsstep : step s (resolveNow env u) (.addKind k) with
+      | error e =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        have hne : exitOfStoreError e ≠ .ok := by
+          intro heq
+          cases e <;> simp [exitOfStoreError] at heq
+        exact errOut_contract _ _ hne
+      | ok pair =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        exact okOut_contract _
+  | vocabRetire k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hsstep : step s (resolveNow env u) (.retireKind k) with
+      | error e =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        have hne : exitOfStoreError e ≠ .ok := by
+          intro heq
+          cases e <;> simp [exitOfStoreError] at heq
+        exact errOut_contract _ _ hne
+      | ok pair =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        exact okOut_contract _
+  | nodeRecord nid k val u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hsstep : step s (resolveNow env u) (.recordNode nid k val) with
+      | error e =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        have hne : exitOfStoreError e ≠ .ok := by
+          intro heq
+          cases e <;> simp [exitOfStoreError] at heq
+        exact errOut_contract _ _ hne
+      | ok pair =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        exact okOut_contract _
+  | nodeRetire nid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hsstep : step s (resolveNow env u) (.recordNode nid kRetired none) with
+      | error e =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        have hne : exitOfStoreError e ≠ .ok := by
+          intro heq
+          cases e <;> simp [exitOfStoreError] at heq
+        exact errOut_contract _ _ hne
+      | ok pair =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        exact okOut_contract _
+  | edgeRecord eid src dst k u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hsstep : step s (resolveNow env u) (.recordEdge eid src dst k) with
+      | error e =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        have hne : exitOfStoreError e ≠ .ok := by
+          intro heq
+          cases e <;> simp [exitOfStoreError] at heq
+        exact errOut_contract _ _ hne
+      | ok pair =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        exact okOut_contract _
+  | edgeRetire eid src dst u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hsstep : step s (resolveNow env u) (.recordEdge eid src dst kRetired) with
+      | error e =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        have hne : exitOfStoreError e ≠ .ok := by
+          intro heq
+          cases e <;> simp [exitOfStoreError] at heq
+        exact errOut_contract _ _ hne
+      | ok pair =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        exact okOut_contract _
+  | claimRetire cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hsstep : step s (resolveNow env u) (.retireClaim cid) with
+      | error e =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        have hne : exitOfStoreError e ≠ .ok := by
+          intro heq
+          cases e <;> simp [exitOfStoreError] at heq
+        exact errOut_contract _ _ hne
+      | ok pair =>
+        simp [execWrite, CliCmd.writeOp, hsstep]
+        exact okOut_contract _
+  | claimAcquire nid holder exp cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hexp : resolveExpiry (resolveNow env u) exp with
+      | none =>
+        simp [execWrite, hexp]
+        exact errOut_contract _ _ (by decide)
+      | some expiresAt =>
+        cases hsstep : step s (resolveNow env u)
+            (.acquireClaim nid holder expiresAt (cid.getD env.freshUuid)) with
+        | error e =>
+          simp [execWrite, hexp, CliCmd.writeOp, hsstep]
+          have hne : exitOfStoreError e ≠ .ok := by
+            intro heq
+            cases e <;> simp [exitOfStoreError] at heq
+          exact errOut_contract _ _ hne
+        | ok pair =>
+          simp [execWrite, hexp, CliCmd.writeOp, hsstep]
+          exact okOut_contract _
+  | claimTransfer old holder exp cid u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      cases hexp : resolveExpiry (resolveNow env u) exp with
+      | none =>
+        simp [execWrite, hexp]
+        exact errOut_contract _ _ (by decide)
+      | some expiresAt =>
+        cases hsstep : step s (resolveNow env u)
+            (.transferClaim old holder expiresAt (cid.getD env.freshUuid)) with
+        | error e =>
+          simp [execWrite, hexp, CliCmd.writeOp, hsstep]
+          have hne : exitOfStoreError e ≠ .ok := by
+            intro heq
+            cases e <;> simp [exitOfStoreError] at heq
+          exact errOut_contract _ _ hne
+        | ok pair =>
+          simp [execWrite, hexp, CliCmd.writeOp, hsstep]
+          exact okOut_contract _
 
 theorem cli_exit_stream_contract (st : CliState) (env : CliEnv) :
     StreamOk (stepCli st env).2 ∧ StoreErrorExitBijection := by
   refine ⟨?_, storeError_exit_bijection⟩
   unfold stepCli
-  by_cases hok : ((canonOut (stepCliRaw st env).2).exitCode == .ok) = true
-  · simp [hok]
-    exact canonOut_contract _
-  · simp [hok]
-    exact canonOut_contract _
+  cases hp : parseArgs env.argv with
+  | error c =>
+    exact errOut_contract _ _ (by decide)
+  | ok p =>
+    cases p with
+    | help =>
+      exact okOut_contract _
+    | version =>
+      exact okOut_contract _
+    | command cmd =>
+      exact runCommand_stream st env cmd
+
+theorem parse_error_is_usage (st : CliState) (env : CliEnv)
+    (h : parseArgs env.argv = .error .usageError) :
+    (stepCli st env).2.exitCode = .usageError ∧ (stepCli st env).1 = st := by
+  simp [stepCli, h, errOut]
+
+theorem leading_flag_usage (st : CliState) (env : CliEnv) (flag : String)
+    (hflag : isFlag flag = true) (hne : env.argv.head? = some flag)
+    (hhelp : env.argv ≠ ["--help"]) (hversion : env.argv ≠ ["--version"]) :
+    (stepCli st env).2.exitCode = .usageError := by
+  cases hargv : env.argv with
+  | nil =>
+    simp [hargv] at hne
+  | cons x xs =>
+    have hx : x = flag := by
+      simpa [hargv] using hne
+    subst hx
+    cases xs with
+    | nil =>
+      by_cases hh : x = "--help"
+      · exact (hhelp (by simp [hargv, hh])).elim
+      · by_cases hv : x = "--version"
+        · exact (hversion (by simp [hargv, hv])).elim
+        · simp [stepCli, parseArgs, hargv, hh, hv, errOut]
+    | cons action rest =>
+      have hparse : parseArgs (x :: action :: rest) = .error .usageError := by
+        unfold parseArgs
+        cases hc : parseCommand x action rest with
+        | none =>
+          simp [hc]
+        | some cmd =>
+          have hs := parseCommand_names x action rest cmd hc
+          have hspace : cmd.spaceName = x := hs.1
+          have hnot : isFlag x = false := by
+            cases cmd <;> simp [CliCmd.spaceName] at hspace
+            all_goals
+              rw [← hspace]
+              simp [isFlag]
+          simp [hflag] at hnot
+      simp [stepCli, hargv, hparse, errOut]
+
+theorem duplicate_db_usage (raw : RawFlags) (v1 v2 : String) (more : List String)
+    (h : raw.db = some v1) :
+    parseFlagList ("--db" :: v2 :: more) raw = none := by
+  simp [parseFlagList, h, setOnce]
+
+theorem unknown_flag_rejected (raw : RawFlags) :
+    parseFlagList ["--nope"] raw = none := by
+  simp [parseFlagList]
+
+theorem exclusive_from_to_rejected (a b : String)
+    (ha : isFlag a = false) (hb : isFlag b = false) :
+    parseEdge "list" [] ["--from", a, "--to", b] = none := by
+  unfold parseEdge
+  have hflags : parseFlagList ["--from", a, "--to", b] emptyRaw =
+      some { emptyRaw with fromNode := some a, toNode := some b } := by
+    unfold parseFlagList
+    simp [ha, emptyRaw, setOnce]
+    unfold parseFlagList
+    simp [hb, setOnce]
+    rfl
+  simp [hflags]
+
+theorem expiry_both_rejected (raw : RawFlags) (t : Timestamp) (d : Int)
+    (hex : raw.expiresAt = some t) (httl : raw.ttl = some d) :
+    expiryOf raw = none := by
+  simp [expiryOf, hex, httl]
+
+theorem parse_failure_usage (st : CliState) (env : CliEnv)
+    (h : parseArgs env.argv = .error .usageError) :
+    (stepCli st env).2.exitCode = .usageError := by
+  simp [stepCli, h, errOut]
+
+theorem stepCli_store_error_exit (e : StoreError) :
+    (exitOfStoreError e).toNat = 3 ∨ (exitOfStoreError e).toNat = 4 ∨
+      (exitOfStoreError e).toNat = 5 ∨ (exitOfStoreError e).toNat = 6 :=
+  storeError_exit_bijection.1 e
 
 end FlygraphCliSpec

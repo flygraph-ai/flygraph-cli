@@ -126,7 +126,7 @@ fn lean_reports_pinned_version() {
 }
 
 fn assert_forbidden_tokens() {
-    for source in [CORE, CLI] {
+    for source in [CORE, CLI, TRACE] {
         for token in FORBIDDEN {
             assert!(
                 !source.lines().flat_map(words).any(|word| word == token),
