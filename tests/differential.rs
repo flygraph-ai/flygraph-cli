@@ -12,6 +12,25 @@ const UUID: &str = "00000000-0000-0000-0000-000000000001";
 const UUID2: &str = "00000000-0000-0000-0000-000000000002";
 const UUID_UPPER: &str = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
 
+fn nl(s: &str) -> String {
+    format!("{s}\n")
+}
+
+fn json_error(code: &str, exit_code: u8, message: &str) -> String {
+    format!("{{\"code\":\"{code}\",\"exit_code\":{exit_code},\"message\":\"{message}\"}}\n")
+}
+
+fn storage_stderr_ok(argv: &[String], stderr: &str) -> bool {
+    if argv
+        .windows(2)
+        .any(|pair| pair[0] == "--format" && pair[1] == "text")
+    {
+        stderr.starts_with("STORAGE:") && stderr.ends_with('\n')
+    } else {
+        stderr.contains("\"code\":\"STORAGE\"") && stderr.ends_with('\n')
+    }
+}
+
 fn cmd(clock: i64, env_db: Option<&str>, argv: &[&str]) -> CliCommand {
     cmd_uuid(clock, UUID, env_db, argv)
 }
@@ -51,14 +70,14 @@ fn lean_trace_init_and_command_sequence() {
         ],
     );
     assert_eq!(outputs[0].exit_code, 0);
-    assert_eq!(outputs[0].stdout, "{\"last_recorded_at\":7}");
+    assert_eq!(outputs[0].stdout, nl("{\"last_recorded_at\":7}"));
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, "{\"event_id\":2}");
+    assert_eq!(outputs[1].stdout, nl("{\"event_id\":2}"));
     assert_eq!(outputs[2].exit_code, 0);
-    assert_eq!(outputs[2].stdout, "{\"event_id\":3}");
+    assert_eq!(outputs[2].stdout, nl("{\"event_id\":3}"));
     assert_eq!(outputs[3].exit_code, 0);
     assert!(outputs[3].stdout.contains("n1"));
-    assert_eq!(outputs[4].stdout, "flygraph 0.1.0");
+    assert_eq!(outputs[4].stdout, nl("flygraph 0.1.0"));
 }
 
 #[test]
@@ -71,8 +90,8 @@ fn lean_trace_store_init_via_cli_command() {
             cmd(5, None, &["--help"]),
         ],
     );
-    assert_eq!(outputs[0].stdout, "{\"path\":\"graph.db\"}");
-    assert_eq!(outputs[1].stdout, "{\"last_recorded_at\":0}");
+    assert_eq!(outputs[0].stdout, nl("{\"path\":\"graph.db\"}"));
+    assert_eq!(outputs[1].stdout, nl("{\"last_recorded_at\":0}"));
     assert!(outputs[2].stdout.starts_with("flygraph\n"));
     assert!(outputs[2].stdout.contains("\ninit\n"));
 }
@@ -93,9 +112,12 @@ fn oracle_lean_top_level_init_alias() {
     );
     assert_eq!(store_init, top_init);
     assert_eq!(top_init[0].exit_code, 0);
-    assert_eq!(top_init[0].stdout, "{\"path\":\".flygraph/flygraph.db\"}");
+    assert_eq!(
+        top_init[0].stdout,
+        nl("{\"path\":\".flygraph/flygraph.db\"}")
+    );
     assert_eq!(top_init[1].exit_code, 0);
-    assert_eq!(top_init[1].stdout, "{\"last_recorded_at\":0}");
+    assert_eq!(top_init[1].stdout, nl("{\"last_recorded_at\":0}"));
 
     let flagged_store = assert_oracle_lean(
         &[StoreSetup::Missing("alias.db".into())],
@@ -123,7 +145,7 @@ fn oracle_lean_top_level_init_alias() {
     );
     assert_eq!(flagged_store, flagged_init);
     assert_eq!(flagged_init[0].exit_code, 0);
-    assert_eq!(flagged_init[1].stdout, "{\"last_recorded_at\":0}");
+    assert_eq!(flagged_init[1].stdout, nl("{\"last_recorded_at\":0}"));
 }
 
 #[test]
@@ -133,7 +155,10 @@ fn lean_trace_missing_and_corrupt_stores() {
         &[cmd(1, Some("missing.db"), &["store", "clock"])],
     );
     assert_eq!(missing[0].exit_code, 3);
-    assert_eq!(missing[0].stderr, "NOT_FOUND: database does not exist");
+    assert_eq!(
+        missing[0].stderr,
+        json_error("NOT_FOUND", 3, "database does not exist")
+    );
 
     let default_missing = run_ok(&[], &[cmd(1, None, &["vocab", "list"])]);
     assert_eq!(default_missing[0].exit_code, 3);
@@ -146,7 +171,7 @@ fn lean_trace_missing_and_corrupt_stores() {
         &[cmd(1, Some("bad.db"), &["store", "clock"])],
     );
     assert_eq!(corrupt[0].exit_code, 6);
-    assert_eq!(corrupt[0].stderr, "STORAGE: corrupt");
+    assert_eq!(corrupt[0].stderr, json_error("STORAGE", 6, "corrupt"));
 }
 
 #[test]
@@ -160,9 +185,9 @@ fn lean_trace_corrupt_message_with_separator_then_version() {
     );
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].exit_code, 6);
-    assert_eq!(outputs[0].stderr, "---");
+    assert_eq!(outputs[0].stderr, json_error("STORAGE", 6, "---"));
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, "flygraph 0.1.0");
+    assert_eq!(outputs[1].stdout, nl("flygraph 0.1.0"));
 }
 
 #[test]
@@ -176,9 +201,9 @@ fn lean_trace_init_db_separator_then_version() {
     );
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].exit_code, 0);
-    assert_eq!(outputs[0].stdout, "{\"path\":\"---\"}");
+    assert_eq!(outputs[0].stdout, nl("{\"path\":\"---\"}"));
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, "flygraph 0.1.0");
+    assert_eq!(outputs[1].stdout, nl("flygraph 0.1.0"));
 }
 
 #[test]
@@ -195,7 +220,7 @@ fn lean_trace_invalid_args() {
     );
     for output in outputs {
         assert_eq!(output.exit_code, 2);
-        assert_eq!(output.stderr, "USAGE: invalid arguments");
+        assert_eq!(output.stderr, json_error("USAGE", 2, "invalid arguments"));
     }
 }
 
@@ -354,18 +379,18 @@ fn oracle_lean_db_resolution_and_store_init() {
 }
 
 fn assert_db_resolution(outputs: &[CliTraceOutput]) {
-    assert_eq!(outputs[0].stdout, "{\"last_recorded_at\":3}");
-    assert_eq!(outputs[1].stdout, "{\"last_recorded_at\":4}");
-    assert_eq!(outputs[2].stdout, "{\"last_recorded_at\":5}");
+    assert_eq!(outputs[0].stdout, nl("{\"last_recorded_at\":3}"));
+    assert_eq!(outputs[1].stdout, nl("{\"last_recorded_at\":4}"));
+    assert_eq!(outputs[2].stdout, nl("{\"last_recorded_at\":5}"));
     assert_eq!(outputs[3].exit_code, 2);
     assert_eq!(outputs[4].exit_code, 2);
     assert_store_init_slots(outputs);
 }
 
 fn assert_store_init_slots(outputs: &[CliTraceOutput]) {
-    assert_eq!(outputs[5].stdout, "{\"path\":\"new.db\"}");
-    assert_eq!(outputs[6].stdout, "{\"path\":\"new.db\"}");
-    assert_eq!(outputs[7].stdout, "{\"path\":\"flag.db\"}");
+    assert_eq!(outputs[5].stdout, nl("{\"path\":\"new.db\"}"));
+    assert_eq!(outputs[6].stdout, nl("{\"path\":\"new.db\"}"));
+    assert_eq!(outputs[7].stdout, nl("{\"path\":\"flag.db\"}"));
     assert_eq!(outputs[8].exit_code, 6);
     assert_eq!(outputs[9].exit_code, 3);
 }
@@ -444,11 +469,14 @@ fn oracle_lean_timestamp_and_i64_boundaries() {
 
 fn assert_timestamp_bounds(outputs: &[CliTraceOutput]) {
     assert_eq!(outputs[0].exit_code, 0);
-    assert_eq!(outputs[0].stdout, "{\"last_recorded_at\":0}");
+    assert_eq!(outputs[0].stdout, nl("{\"last_recorded_at\":0}"));
     assert_eq!(outputs[3].exit_code, 2);
     assert_eq!(outputs[4].exit_code, 2);
     assert_eq!(outputs[7].exit_code, 2);
-    assert_eq!(outputs[7].stderr, "USAGE: now + ttl overflow");
+    assert_eq!(
+        outputs[7].stderr,
+        json_error("USAGE", 2, "now + ttl overflow")
+    );
     assert_expiry_failures(outputs);
 }
 
@@ -1243,7 +1271,7 @@ proptest! {
         prop_assert_eq!(&lean_store, &lean_init);
         prop_assert_eq!(oracle::run_trace(&setups, &store_cmds), lean_store);
         prop_assert_eq!(oracle::run_trace(&setups, &init_cmds), lean_init.clone());
-        prop_assert_eq!(lean_init[1].stdout.as_str(), "{\"last_recorded_at\":0}");
+        prop_assert_eq!(lean_init[1].stdout.as_str(), "{\"last_recorded_at\":0}\n");
     }
 
     #[test]
@@ -1286,7 +1314,7 @@ proptest! {
             if expected.exit_code == 6 {
                 prop_assert_eq!(actual.exit_code, 6);
                 prop_assert!(actual.stdout.is_empty());
-                prop_assert!(actual.stderr.starts_with("STORAGE:"));
+                prop_assert!(storage_stderr_ok(&command.argv, &actual.stderr));
             } else {
                 prop_assert_eq!(&actual, expected);
             }

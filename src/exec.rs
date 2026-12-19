@@ -4,13 +4,14 @@ use std::path::Path;
 use flygraph_core::{EventId, GraphStore, StoreError, Uuid};
 
 use crate::args::{
-    CliCmd, EdgeDir, MISSING_DB, Parsed, USAGE_INVALID, USAGE_OVERFLOW, parse_args, resolve_expiry,
-    resolve_now, resolve_target,
+    CliCmd, EdgeDir, MISSING_DB, Parsed, USAGE_INVALID, USAGE_OVERFLOW, parse_args,
+    requested_format, resolve_expiry, resolve_now, resolve_target,
 };
 use crate::format::{
-    HELP_TEXT, OutputFormat, VERSION_TEXT, render_claim_get, render_claim_history, render_claims,
-    render_clock, render_edge_get, render_edges, render_events, render_init_ok,
-    render_node_history, render_nodes, render_vocab, render_write_ok,
+    OutputFormat, VERSION_TEXT, help_text, render_claim_get, render_claim_history,
+    render_claim_write_ok, render_claims, render_clock, render_edge_get, render_edges,
+    render_error, render_events, render_init_ok, render_node_history, render_nodes, render_vocab,
+    render_write_ok, terminate,
 };
 
 pub struct Runtime {
@@ -27,8 +28,8 @@ pub struct CliResult {
 
 pub fn run(argv: &[String], runtime: &Runtime) -> CliResult {
     match parse_args(argv) {
-        Err(()) => usage_invalid(),
-        Ok(Parsed::Help) => ok(HELP_TEXT.to_string()),
+        Err(()) => usage_invalid(requested_format(argv)),
+        Ok(Parsed::Help(topic)) => ok(help_text(&topic)),
         Ok(Parsed::Version) => ok(VERSION_TEXT.to_string()),
         Ok(Parsed::Command(cmd)) => run_command(&cmd, runtime),
     }
@@ -45,43 +46,43 @@ fn run_command(cmd: &CliCmd, runtime: &Runtime) -> CliResult {
 
 fn open_for(cmd: &CliCmd, path: &str) -> Result<GraphStore, CliResult> {
     if cmd.is_store_init() {
-        open_init(path)
+        open_init(path, cmd.utility().format)
     } else {
-        open_existing(path)
+        open_existing(path, cmd.utility().format)
     }
 }
 
-fn open_init(path: &str) -> Result<GraphStore, CliResult> {
-    ensure_parent(path)?;
-    GraphStore::open(path).map_err(store_fail)
+fn open_init(path: &str, fmt: OutputFormat) -> Result<GraphStore, CliResult> {
+    ensure_parent(path, fmt)?;
+    GraphStore::open(path).map_err(|error| store_fail(fmt, error))
 }
 
-fn open_existing(path: &str) -> Result<GraphStore, CliResult> {
+fn open_existing(path: &str, fmt: OutputFormat) -> Result<GraphStore, CliResult> {
     match Path::new(path).try_exists() {
-        Ok(true) => open_initialized(path),
-        Ok(false) => Err(not_found()),
-        Err(error) => Err(storage_io(&error)),
+        Ok(true) => open_initialized(path, fmt),
+        Ok(false) => Err(not_found(fmt)),
+        Err(error) => Err(storage_io(fmt, &error)),
     }
 }
 
-fn open_initialized(path: &str) -> Result<GraphStore, CliResult> {
+fn open_initialized(path: &str, fmt: OutputFormat) -> Result<GraphStore, CliResult> {
     match fs::metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() == 0 => {
-            Err(err(6, "STORAGE: database file is empty"))
+            Err(err(fmt, 6, "STORAGE: database file is empty"))
         }
-        Ok(_) => GraphStore::open(path).map_err(store_fail),
-        Err(error) => Err(storage_io(&error)),
+        Ok(_) => GraphStore::open(path).map_err(|error| store_fail(fmt, error)),
+        Err(error) => Err(storage_io(fmt, &error)),
     }
 }
 
-fn ensure_parent(path: &str) -> Result<(), CliResult> {
+fn ensure_parent(path: &str, fmt: OutputFormat) -> Result<(), CliResult> {
     let Some(parent) = Path::new(path).parent() else {
         return Ok(());
     };
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(parent).map_err(|error| storage_io(&error))
+    fs::create_dir_all(parent).map_err(|error| storage_io(fmt, &error))
 }
 
 fn exec_open(
@@ -134,28 +135,28 @@ fn exec_read(cmd: &CliCmd, now: i64, store: &GraphStore) -> CliResult {
         CliCmd::ClaimGet(nid, u) => read_claim(store, nid, now, u.format),
         CliCmd::ClaimHistory(nid, u) => read_claim_history(store, nid, u.format),
         CliCmd::EventList(after, limit, u) => read_events(store, *after, *limit, u.format),
-        _ => usage_invalid(),
+        _ => usage_invalid(cmd.utility().format),
     }
 }
 
 fn read_clock(store: &GraphStore, fmt: OutputFormat) -> CliResult {
     match store.last_recorded_at() {
         Ok(last) => ok(render_clock(fmt, last)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
 fn read_vocab(store: &GraphStore, fmt: OutputFormat) -> CliResult {
     match store.vocabulary() {
         Ok(state) => ok(render_vocab(fmt, state.version, &state.kinds)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
 fn read_node(store: &GraphStore, nid: &str, fmt: OutputFormat) -> CliResult {
     match store.active_node(nid) {
         Ok(rows) => ok(render_nodes(fmt, &rows)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
@@ -173,7 +174,7 @@ fn read_node_list(
     };
     match rows {
         Ok(rows) => ok(render_nodes(fmt, &rows)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
@@ -187,21 +188,21 @@ fn read_unclaimed(
 ) -> CliResult {
     match store.unclaimed_nodes(&as_strs(all_of), &as_strs(none_of), now, limit_u32(limit)) {
         Ok(rows) => ok(render_nodes(fmt, &rows)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
 fn read_node_history(store: &GraphStore, nid: &str, fmt: OutputFormat) -> CliResult {
     match store.node_history(nid) {
         Ok(rows) => ok(render_node_history(fmt, &rows)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
 fn read_edge(store: &GraphStore, eid: &str, fmt: OutputFormat) -> CliResult {
     match store.active_edge(eid) {
         Ok(row) => ok(render_edge_get(fmt, row.as_ref())),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
@@ -213,28 +214,28 @@ fn read_edge_list(store: &GraphStore, dir: &EdgeDir, fmt: OutputFormat) -> CliRe
     };
     match rows {
         Ok(rows) => ok(render_edges(fmt, &rows)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
 fn read_claims(store: &GraphStore, now: i64, fmt: OutputFormat) -> CliResult {
     match store.active_claims(now) {
         Ok(rows) => ok(render_claims(fmt, &rows)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
 fn read_claim(store: &GraphStore, nid: &str, now: i64, fmt: OutputFormat) -> CliResult {
     match store.active_lease(nid, now) {
         Ok(row) => ok(render_claim_get(fmt, row.as_ref())),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
 fn read_claim_history(store: &GraphStore, nid: &str, fmt: OutputFormat) -> CliResult {
     match store.claim_history(nid) {
         Ok(rows) => ok(render_claim_history(fmt, &rows)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
@@ -242,7 +243,7 @@ fn read_events(store: &GraphStore, after: u64, limit: u64, fmt: OutputFormat) ->
     let after_id = EventId(i64::try_from(after).unwrap_or(i64::MAX));
     match store.events_after(after_id, limit_u32(limit)) {
         Ok(rows) => ok(render_events(fmt, &rows)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
@@ -263,7 +264,7 @@ fn write_claim(
     exp: &crate::args::ExpirySpec,
 ) -> CliResult {
     match resolve_expiry(now, exp) {
-        None => err(2, USAGE_OVERFLOW),
+        None => err(cmd.utility().format, 2, USAGE_OVERFLOW),
         Some(expires_at) => apply_claim_write(cmd, runtime, now, store, expires_at),
     }
 }
@@ -277,13 +278,14 @@ fn apply_claim_write(
 ) -> CliResult {
     match cmd {
         CliCmd::ClaimAcquire(nid, holder, _, cid, u) => {
-            let claim_id = match claim_uuid(cid.as_deref(), &runtime.uuid) {
+            let claim_id = match claim_uuid(cid.as_deref(), &runtime.uuid, u.format) {
                 Ok(id) => id,
                 Err(result) => return result,
             };
-            finish_write(
+            finish_claim_write(
                 store.acquire_claim(now, nid, holder, expires_at, claim_id),
                 u.format,
+                &claim_id.to_string(),
             )
         }
         CliCmd::ClaimTransfer(old, holder, _, cid, u) => TransferReq {
@@ -297,7 +299,7 @@ fn apply_claim_write(
             fmt: u.format,
         }
         .run(),
-        _ => usage_invalid(),
+        _ => usage_invalid(cmd.utility().format),
     }
 }
 
@@ -314,18 +316,19 @@ struct TransferReq<'a> {
 
 impl TransferReq<'_> {
     fn run(self) -> CliResult {
-        let old_id = match parse_uuid(self.old) {
+        let old_id = match parse_uuid(self.old, self.fmt) {
             Ok(id) => id,
             Err(result) => return result,
         };
-        let new_id = match claim_uuid(self.cid, &self.runtime.uuid) {
+        let new_id = match claim_uuid(self.cid, &self.runtime.uuid, self.fmt) {
             Ok(id) => id,
             Err(result) => return result,
         };
-        finish_write(
+        finish_claim_write(
             self.store
                 .transfer_claim(self.now, old_id, self.holder, self.expires_at, new_id),
             self.fmt,
+            &new_id.to_string(),
         )
     }
 }
@@ -350,12 +353,12 @@ fn write_plain(cmd: &CliCmd, now: i64, store: &mut GraphStore) -> CliResult {
             u.format,
         ),
         CliCmd::ClaimRetire(cid, u) => retire_claim_now(store, now, cid, u.format),
-        _ => usage_invalid(),
+        _ => usage_invalid(cmd.utility().format),
     }
 }
 
 fn retire_claim_now(store: &mut GraphStore, now: i64, cid: &str, fmt: OutputFormat) -> CliResult {
-    match parse_uuid(cid) {
+    match parse_uuid(cid, fmt) {
         Ok(id) => finish_write(store.retire_claim(now, id), fmt),
         Err(result) => result,
     }
@@ -364,19 +367,30 @@ fn retire_claim_now(store: &mut GraphStore, now: i64, cid: &str, fmt: OutputForm
 fn finish_write(result: Result<EventId, StoreError>, fmt: OutputFormat) -> CliResult {
     match result {
         Ok(eid) => ok(render_write_ok(fmt, eid)),
-        Err(error) => store_fail(error),
+        Err(error) => store_fail(fmt, error),
     }
 }
 
-fn claim_uuid(explicit: Option<&str>, fresh: &str) -> Result<Uuid, CliResult> {
+fn finish_claim_write(
+    result: Result<EventId, StoreError>,
+    fmt: OutputFormat,
+    claim_id: &str,
+) -> CliResult {
+    match result {
+        Ok(eid) => ok(render_claim_write_ok(fmt, eid, claim_id)),
+        Err(error) => store_fail(fmt, error),
+    }
+}
+
+fn claim_uuid(explicit: Option<&str>, fresh: &str, fmt: OutputFormat) -> Result<Uuid, CliResult> {
     match explicit {
-        Some(cid) => parse_uuid(cid),
-        None => parse_uuid(&crate::args::normalize_uuid(fresh)),
+        Some(cid) => parse_uuid(cid, fmt),
+        None => parse_uuid(&crate::args::normalize_uuid(fresh), fmt),
     }
 }
 
-fn parse_uuid(text: &str) -> Result<Uuid, CliResult> {
-    Uuid::parse_str(text).map_err(|_| usage_invalid())
+fn parse_uuid(text: &str, fmt: OutputFormat) -> Result<Uuid, CliResult> {
+    Uuid::parse_str(text).map_err(|_| usage_invalid(fmt))
 }
 
 fn as_strs(items: &[String]) -> Vec<&str> {
@@ -387,7 +401,7 @@ fn limit_u32(limit: u64) -> u32 {
     u32::try_from(limit).unwrap_or(u32::MAX)
 }
 
-fn store_fail(error: StoreError) -> CliResult {
+fn store_fail(fmt: OutputFormat, error: StoreError) -> CliResult {
     let code = match &error {
         StoreError::NotFound(_) => 3,
         StoreError::ClaimConflict(_) => 4,
@@ -395,33 +409,33 @@ fn store_fail(error: StoreError) -> CliResult {
         StoreError::Storage(_) => 6,
         _ => 6,
     };
-    err(code, &error.to_string())
+    err(fmt, code, &error.to_string())
 }
 
 fn ok(stdout: String) -> CliResult {
     CliResult {
         code: 0,
-        stdout,
+        stdout: terminate(stdout),
         stderr: String::new(),
     }
 }
 
-fn err(code: i32, stderr: &str) -> CliResult {
+fn err(fmt: OutputFormat, code: i32, stderr: &str) -> CliResult {
     CliResult {
         code,
         stdout: String::new(),
-        stderr: stderr.to_string(),
+        stderr: terminate(render_error(fmt, code, stderr)),
     }
 }
 
-fn usage_invalid() -> CliResult {
-    err(2, USAGE_INVALID)
+fn usage_invalid(fmt: OutputFormat) -> CliResult {
+    err(fmt, 2, USAGE_INVALID)
 }
 
-fn not_found() -> CliResult {
-    err(3, MISSING_DB)
+fn not_found(fmt: OutputFormat) -> CliResult {
+    err(fmt, 3, MISSING_DB)
 }
 
-fn storage_io(error: &std::io::Error) -> CliResult {
-    err(6, &format!("STORAGE: {error}"))
+fn storage_io(fmt: OutputFormat, error: &std::io::Error) -> CliResult {
+    err(fmt, 6, &format!("STORAGE: {error}"))
 }

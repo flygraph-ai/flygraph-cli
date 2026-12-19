@@ -92,11 +92,11 @@ structure CliOutput where
   stderr : Option String
   deriving DecidableEq, Repr
 
-def okOut (stdout : String) : CliOutput :=
-  { exitCode := .ok, stdout := some stdout, stderr := none }
+def terminate (s : String) : String :=
+  if s.isEmpty then s else s ++ "\n"
 
-def errOut (code : ExitCode) (stderr : String) : CliOutput :=
-  { exitCode := code, stdout := none, stderr := some stderr }
+def okOut (stdout : String) : CliOutput :=
+  { exitCode := .ok, stdout := some (terminate stdout), stderr := none }
 
 def dropPath (path : String) : List (String × StoreSlot) → List (String × StoreSlot)
   | [] => []
@@ -271,8 +271,14 @@ def CliCmd.writeOp (cmd : CliCmd) (claimId : ClaimId) (expiresAt : Timestamp) : 
       some (.transferClaim old holder expiresAt (cid.getD (normalizeUuid claimId)))
   | _ => none
 
+inductive HelpTopic where
+  | root
+  | space (s : String)
+  | leaf (s a : String)
+  deriving DecidableEq, Repr
+
 inductive Parsed where
-  | help
+  | help (topic : HelpTopic)
   | version
   | command (cmd : CliCmd)
   deriving DecidableEq, Repr
@@ -544,19 +550,59 @@ def parseCommand (space action : String) (rest : List String) : Option CliCmd :=
     if cmd.spaceName == space && cmd.actionName == action then some cmd else none
   | none => none
 
+def isHelpSpace (s : String) : Bool :=
+  s == "store" || s == "vocab" || s == "node" || s == "edge" || s == "claim" || s == "event"
+
+def isHelpLeaf (s a : String) : Bool :=
+  match s, a with
+  | "store", "init" => true
+  | "store", "clock" => true
+  | "vocab", "list" => true
+  | "vocab", "add" => true
+  | "vocab", "retire" => true
+  | "node", "record" => true
+  | "node", "retire" => true
+  | "node", "get" => true
+  | "node", "list" => true
+  | "node", "unclaimed" => true
+  | "node", "history" => true
+  | "edge", "record" => true
+  | "edge", "retire" => true
+  | "edge", "get" => true
+  | "edge", "list" => true
+  | "claim", "acquire" => true
+  | "claim", "retire" => true
+  | "claim", "transfer" => true
+  | "claim", "list" => true
+  | "claim", "get" => true
+  | "claim", "history" => true
+  | "event", "list" => true
+  | _, _ => false
+
+def parseHelp : List String → Option HelpTopic
+  | "--help" :: [] => some .root
+  | "init" :: "--help" :: [] => some (.leaf "store" "init")
+  | space :: "--help" :: [] =>
+    if isHelpSpace space then some (.space space) else none
+  | space :: action :: "--help" :: [] =>
+    if isHelpLeaf space action then some (.leaf space action) else none
+  | _ => none
+
 def parseArgs (argv : List String) : Except ExitCode Parsed :=
-  match argv with
-  | "--help" :: [] => .ok .help
-  | "--version" :: [] => .ok .version
-  | "init" :: rest =>
-    match parseStore "init" (takePositionals rest).1 (takePositionals rest).2 with
-    | some cmd => .ok (.command cmd)
-    | none => .error .usageError
-  | space :: action :: rest =>
-    match parseCommand space action rest with
-    | some cmd => .ok (.command cmd)
-    | none => .error .usageError
-  | _ => .error .usageError
+  match parseHelp argv with
+  | some topic => .ok (.help topic)
+  | none =>
+    match argv with
+    | "--version" :: [] => .ok .version
+    | "init" :: rest =>
+      match parseStore "init" (takePositionals rest).1 (takePositionals rest).2 with
+      | some cmd => .ok (.command cmd)
+      | none => .error .usageError
+    | space :: action :: rest =>
+      match parseCommand space action rest with
+      | some cmd => .ok (.command cmd)
+      | none => .error .usageError
+    | _ => .error .usageError
 
 def resolveTarget (env : CliEnv) (u : UtilityFlags) : String :=
   match u.db with
@@ -666,17 +712,100 @@ def formatLines (fmt : OutputFormat) (text : List String) (json : List String) :
   | .text => joinLines text
   | .json => jsonArray json
 
-def helpText : String :=
-  joinLines
-    [ "flygraph"
-    , "init"
-    , "store init|clock"
-    , "vocab list|add|retire"
-    , "node record|retire|get|list|unclaimed|history"
-    , "edge record|retire|get|list"
-    , "claim acquire|retire|transfer|list|get|history"
-    , "event list"
-    , "--db --now --format --help --version" ]
+def exitHelpLines : List String :=
+  ["0 ok", "2 usage", "3 not found", "4 conflict", "5 invariant", "6 storage"]
+
+def globalFlagLines : List String :=
+  [ "--db <path> default .flygraph/flygraph.db"
+  , "--now <i64>"
+  , "--format text|json default json"
+  , "--help"
+  , "--version" ]
+
+def rootHelpLines : List String :=
+  [ "flygraph"
+  , "init"
+  , "store init"
+  , "store clock"
+  , "vocab list"
+  , "vocab add <kind>"
+  , "vocab retire <kind>"
+  , "node record <node_id> <kind>"
+  , "node retire <node_id>"
+  , "node get <node_id>"
+  , "node list"
+  , "node unclaimed"
+  , "node history <node_id>"
+  , "edge record <edge_id> <src_node_id> <dst_node_id> <kind>"
+  , "edge retire <edge_id> <src_node_id> <dst_node_id>"
+  , "edge get <edge_id>"
+  , "edge list"
+  , "claim acquire <node_id> <holder>"
+  , "claim retire <claim_id>"
+  , "claim transfer <claim_id> <holder>"
+  , "claim list"
+  , "claim get <node_id>"
+  , "claim history <node_id>"
+  , "event list" ] ++ globalFlagLines ++ exitHelpLines
+
+def spaceHelpLines : String → List String
+  | "store" => ["store", "init", "clock"]
+  | "vocab" => ["vocab", "list", "add <kind>", "retire <kind>"]
+  | "node" =>
+    ["node", "record <node_id> <kind>", "retire <node_id>", "get <node_id>", "list",
+      "unclaimed", "history <node_id>"]
+  | "edge" =>
+    ["edge", "record <edge_id> <src_node_id> <dst_node_id> <kind>",
+      "retire <edge_id> <src_node_id> <dst_node_id>", "get <edge_id>", "list"]
+  | "claim" =>
+    ["claim", "acquire <node_id> <holder>", "retire <claim_id>",
+      "transfer <claim_id> <holder>", "list", "get <node_id>", "history <node_id>"]
+  | "event" => ["event", "list"]
+  | s => [s]
+
+def leafUsageLine : String → String → String
+  | "store", "init" => "store init"
+  | "store", "clock" => "store clock"
+  | "vocab", "list" => "vocab list"
+  | "vocab", "add" => "vocab add <kind>"
+  | "vocab", "retire" => "vocab retire <kind>"
+  | "node", "record" => "node record <node_id> <kind>"
+  | "node", "retire" => "node retire <node_id>"
+  | "node", "get" => "node get <node_id>"
+  | "node", "list" => "node list"
+  | "node", "unclaimed" => "node unclaimed"
+  | "node", "history" => "node history <node_id>"
+  | "edge", "record" => "edge record <edge_id> <src_node_id> <dst_node_id> <kind>"
+  | "edge", "retire" => "edge retire <edge_id> <src_node_id> <dst_node_id>"
+  | "edge", "get" => "edge get <edge_id>"
+  | "edge", "list" => "edge list"
+  | "claim", "acquire" => "claim acquire <node_id> <holder>"
+  | "claim", "retire" => "claim retire <claim_id>"
+  | "claim", "transfer" => "claim transfer <claim_id> <holder>"
+  | "claim", "list" => "claim list"
+  | "claim", "get" => "claim get <node_id>"
+  | "claim", "history" => "claim history <node_id>"
+  | "event", "list" => "event list"
+  | s, a => s ++ " " ++ a
+
+def leafFlagLines : String → String → List String
+  | "node", "record" => ["--value <string>"]
+  | "node", "list" =>
+    ["--all-of <kind>", "--none-of <kind>", "--limit <nat> default 4294967295"]
+  | "node", "unclaimed" =>
+    ["--all-of <kind>", "--none-of <kind>", "--limit <nat> default 4294967295"]
+  | "edge", "list" => ["--from <node_id>", "--to <node_id>"]
+  | "claim", "acquire" => ["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>"]
+  | "claim", "transfer" => ["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>"]
+  | "event", "list" =>
+    ["--after <nat> default 0", "--limit <nat> default 4294967295"]
+  | _, _ => []
+
+def helpText : HelpTopic → String
+  | .root => joinLines rootHelpLines
+  | .space s => joinLines (spaceHelpLines s)
+  | .leaf s a =>
+    joinLines ([leafUsageLine s a] ++ leafFlagLines s a ++ globalFlagLines ++ exitHelpLines)
 
 def versionText : String :=
   "flygraph 0.1.0"
@@ -685,6 +814,44 @@ def renderWriteOk (fmt : OutputFormat) (eid : EventId) : String :=
   match fmt with
   | .text => toString eid
   | .json => "{\"event_id\":" ++ toString eid ++ "}"
+
+def renderClaimWriteOk (fmt : OutputFormat) (eid : EventId) (claimId : ClaimId) : String :=
+  match fmt with
+  | .text => toString eid ++ " " ++ claimId
+  | .json =>
+    "{\"event_id\":" ++ toString eid ++ ",\"claim_id\":" ++ jsonEscape claimId ++ "}"
+
+def requestedFormatGo (fmt : OutputFormat) : List String → OutputFormat
+  | [] => fmt
+  | "--format" :: "text" :: rest => requestedFormatGo .text rest
+  | "--format" :: "json" :: rest => requestedFormatGo .json rest
+  | _ :: rest => requestedFormatGo fmt rest
+
+def requestedFormat (argv : List String) : OutputFormat :=
+  requestedFormatGo .json argv
+
+def errorKind : ExitCode → String
+  | .ok => "OK"
+  | .usageError => "USAGE"
+  | .notFound => "NOT_FOUND"
+  | .conflict => "CONFLICT"
+  | .invariantViolation => "INVARIANT"
+  | .storageError => "STORAGE"
+
+def stripKindPrefix (code : ExitCode) (msg : String) : String :=
+  let p := errorKind code ++ ": "
+  if msg.startsWith p then String.ofList (msg.toList.drop p.length) else msg
+
+def renderError (fmt : OutputFormat) (code : ExitCode) (msg : String) : String :=
+  match fmt with
+  | .text => msg
+  | .json =>
+    "{\"code\":" ++ jsonEscape (errorKind code) ++
+      ",\"exit_code\":" ++ toString code.toNat ++
+      ",\"message\":" ++ jsonEscape (stripKindPrefix code msg) ++ "}"
+
+def errOut (fmt : OutputFormat) (code : ExitCode) (msg : String) : CliOutput :=
+  { exitCode := code, stdout := none, stderr := some (terminate (renderError fmt code msg)) }
 
 def renderInitOk (fmt : OutputFormat) (path : String) : String :=
   match fmt with
@@ -761,33 +928,37 @@ def execWrite (st : CliState) (path : String) (s : GraphState) (now : Timestamp)
     (fresh : ClaimId) (cmd : CliCmd) : CliState × CliOutput :=
   let fmt := cmd.utility.format
   match cmd with
-  | .claimAcquire _ _ exp _ _ =>
+  | .claimAcquire _ _ exp cid _ =>
     match resolveExpiry now exp with
-    | none => (st, errOut .usageError "USAGE: now + ttl overflow")
+    | none => (st, errOut fmt .usageError "USAGE: now + ttl overflow")
     | some expiresAt =>
       match cmd.writeOp fresh expiresAt with
-      | none => (st, errOut .usageError "USAGE: invalid write")
+      | none => (st, errOut fmt .usageError "USAGE: invalid write")
       | some op =>
         match step s now op with
-        | .ok (eid, s') => (putStore st path (.valid s'), okOut (renderWriteOk fmt eid))
-        | .error e => (st, errOut (exitOfStoreError e) (storeErrorMessage e))
-  | .claimTransfer _ _ exp _ _ =>
+        | .ok (eid, s') =>
+          (putStore st path (.valid s'),
+            okOut (renderClaimWriteOk fmt eid (cid.getD (normalizeUuid fresh))))
+        | .error e => (st, errOut fmt (exitOfStoreError e) (storeErrorMessage e))
+  | .claimTransfer _ _ exp cid _ =>
     match resolveExpiry now exp with
-    | none => (st, errOut .usageError "USAGE: now + ttl overflow")
+    | none => (st, errOut fmt .usageError "USAGE: now + ttl overflow")
     | some expiresAt =>
       match cmd.writeOp fresh expiresAt with
-      | none => (st, errOut .usageError "USAGE: invalid write")
+      | none => (st, errOut fmt .usageError "USAGE: invalid write")
       | some op =>
         match step s now op with
-        | .ok (eid, s') => (putStore st path (.valid s'), okOut (renderWriteOk fmt eid))
-        | .error e => (st, errOut (exitOfStoreError e) (storeErrorMessage e))
+        | .ok (eid, s') =>
+          (putStore st path (.valid s'),
+            okOut (renderClaimWriteOk fmt eid (cid.getD (normalizeUuid fresh))))
+        | .error e => (st, errOut fmt (exitOfStoreError e) (storeErrorMessage e))
   | _ =>
     match cmd.writeOp fresh 0 with
-    | none => (st, errOut .usageError "USAGE: invalid write")
+    | none => (st, errOut fmt .usageError "USAGE: invalid write")
     | some op =>
       match step s now op with
       | .ok (eid, s') => (putStore st path (.valid s'), okOut (renderWriteOk fmt eid))
-      | .error e => (st, errOut (exitOfStoreError e) (storeErrorMessage e))
+      | .error e => (st, errOut fmt (exitOfStoreError e) (storeErrorMessage e))
 
 def openStore (st : CliState) (path : String) (cmd : CliCmd) (_now : Timestamp) :
     Except (ExitCode × String) (CliState × StoreSlot) :=
@@ -808,20 +979,21 @@ def execCmd (st : CliState) (env : CliEnv) (cmd : CliCmd) (path : String) (now :
   | _, .valid s =>
     if cmd.isRead then (st, okOut (execRead s now cmd))
     else execWrite st path s now env.freshUuid cmd
-  | _, .missing => (st, errOut .notFound "NOT_FOUND: database does not exist")
-  | _, .corrupt msg => (st, errOut .storageError msg)
+  | _, .missing => (st, errOut cmd.utility.format .notFound "NOT_FOUND: database does not exist")
+  | _, .corrupt msg => (st, errOut cmd.utility.format .storageError msg)
 
 def runCommand (st : CliState) (env : CliEnv) (cmd : CliCmd) : CliState × CliOutput :=
   let path := resolveTarget env cmd.utility
   let now := resolveNow env cmd.utility
   match openStore st path cmd now with
-  | .error (code, msg) => (st, errOut code msg)
+  | .error (code, msg) => (st, errOut cmd.utility.format code msg)
   | .ok (st', slot) => execCmd st' env cmd path now slot
 
 def stepCli (st : CliState) (env : CliEnv) : CliState × CliOutput :=
   match parseArgs env.argv with
-  | .error _ => (st, errOut .usageError "USAGE: invalid arguments")
-  | .ok .help => (st, okOut helpText)
+  | .error _ =>
+    (st, errOut (requestedFormat env.argv) .usageError "USAGE: invalid arguments")
+  | .ok (.help topic) => (st, okOut (helpText topic))
   | .ok .version => (st, okOut versionText)
   | .ok (.command cmd) => runCommand st env cmd
 
@@ -938,16 +1110,31 @@ theorem parseCommand_names (space action : String) (rest : List String) (cmd : C
     exact ⟨hs, ha⟩
 
 theorem parseArgs_help (argv : List String) :
-    parseArgs argv = .ok .help ↔ argv = ["--help"] := by
+    parseArgs argv = .ok (.help .root) ↔ argv = ["--help"] := by
   constructor
   · intro h
     unfold parseArgs at h
-    split at h
-    · rfl
-    · cases h
-    · split at h <;> cases h
-    · split at h <;> cases h
-    · cases h
+    cases hh : parseHelp argv with
+    | none =>
+      simp [hh] at h
+      split at h <;> try cases h
+      · split at h <;> cases h
+      · split at h <;> cases h
+    | some topic =>
+      simp [hh] at h
+      cases topic with
+      | root =>
+        unfold parseHelp at hh
+        split at hh
+        · rfl
+        · cases hh
+        · split at hh <;> cases hh
+        · split at hh <;> cases hh
+        · cases hh
+      | space s =>
+        cases h
+      | leaf s a =>
+        cases h
   · intro h
     subst h
     rfl
@@ -957,12 +1144,16 @@ theorem parseArgs_version (argv : List String) :
   constructor
   · intro h
     unfold parseArgs at h
-    split at h
-    · cases h
-    · rfl
-    · split at h <;> cases h
-    · split at h <;> cases h
-    · cases h
+    cases hh : parseHelp argv with
+    | some topic =>
+      simp [hh] at h
+    | none =>
+      simp [hh] at h
+      split at h
+      · rfl
+      · split at h <;> cases h
+      · split at h <;> cases h
+      · cases h
   · intro h
     subst h
     rfl
@@ -970,84 +1161,104 @@ theorem parseArgs_version (argv : List String) :
 theorem parse_requires_space_then_action (argv : List String) (p : Parsed)
     (h : parseArgs argv = .ok p) :
     match p with
-    | .help => argv = ["--help"]
+    | .help topic => parseHelp argv = some topic
     | .version => argv = ["--version"]
     | .command cmd =>
       (∃ rest, argv = cmd.spaceName :: cmd.actionName :: rest) ∨
         (∃ u rest, cmd = .storeInit u ∧ argv = "init" :: rest) := by
   cases p with
-  | help =>
-    exact (parseArgs_help argv).mp h
+  | help topic =>
+    dsimp
+    unfold parseArgs at h
+    cases hh : parseHelp argv with
+    | none =>
+      simp [hh] at h
+      split at h <;> try cases h
+      · split at h <;> cases h
+      · split at h <;> cases h
+    | some topic' =>
+      simp [hh] at h
+      cases h
+      simp
   | version =>
     exact (parseArgs_version argv).mp h
   | command cmd =>
-    cases argv with
-    | nil =>
-      cases h
-    | cons space tail =>
-      by_cases hi : space = "init"
-      · subst hi
-        have hparse :
-            parseArgs ("init" :: tail) =
-              match parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
-              | some cmd => .ok (.command cmd)
-              | none => .error .usageError := by
-          simp [parseArgs]
-        rw [hparse] at h
-        cases hp : parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
-        | none =>
-          simp [hp] at h
-        | some cmd' =>
-          simp [hp] at h
-          cases h
-          have hinit : ∃ u, cmd = .storeInit u := by
-            unfold parseStore at hp
-            cases hf : parseFlagList (takePositionals tail).2 emptyRaw with
-            | none =>
-              simp [hf] at hp
-            | some raw =>
-              simp [hf] at hp
-              by_cases hn : noCommandFlags raw = true
-              · simp [hn] at hp
-                cases hpos : (takePositionals tail).1 with
-                | nil =>
-                  simp [hpos] at hp
-                  exact ⟨utilityOf raw, hp.symm⟩
-                | cons _ _ =>
-                  simp [hpos] at hp
-              · simp [hn] at hp
-          rcases hinit with ⟨u, hu⟩
-          exact Or.inr ⟨u, tail, hu, rfl⟩
-      · cases tail with
-        | nil =>
-          by_cases hh : space = "--help"
-          · subst hh
-            simp [parseArgs] at h
-          · by_cases hv : space = "--version"
-            · subst hv
-              simp [parseArgs] at h
-            · simp [parseArgs, hh, hv, hi] at h
-        | cons action rest =>
+    cases hh : parseHelp argv with
+    | some topic =>
+      unfold parseArgs at h
+      simp [hh] at h
+    | none =>
+      cases argv with
+      | nil =>
+        simp [parseArgs, parseHelp] at h
+      | cons space tail =>
+        by_cases hi : space = "init"
+        · subst hi
           have hparse :
-              parseArgs (space :: action :: rest) =
-                match parseCommand space action rest with
-                | some cmd => .ok (.command cmd)
-                | none => .error .usageError := by
+              parseArgs ("init" :: tail) =
+                match parseHelp ("init" :: tail) with
+                | some topic => .ok (.help topic)
+                | none =>
+                  match parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
+                  | some cmd => .ok (.command cmd)
+                  | none => .error .usageError := by
             simp [parseArgs]
-          rw [hparse] at h
-          cases hc : parseCommand space action rest with
+          rw [hparse, hh] at h
+          cases hp : parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
           | none =>
-            simp [hc] at h
+            simp [hp] at h
           | some cmd' =>
-            simp [hc] at h
+            simp [hp] at h
             cases h
-            have hs := parseCommand_names space action rest cmd hc
-            exact Or.inl ⟨rest, by simp [hs.1, hs.2]⟩
+            have hinit : ∃ u, cmd = .storeInit u := by
+              unfold parseStore at hp
+              cases hf : parseFlagList (takePositionals tail).2 emptyRaw with
+              | none =>
+                simp [hf] at hp
+              | some raw =>
+                simp [hf] at hp
+                by_cases hn : noCommandFlags raw = true
+                · simp [hn] at hp
+                  cases hpos : (takePositionals tail).1 with
+                  | nil =>
+                    simp [hpos] at hp
+                    exact ⟨utilityOf raw, hp.symm⟩
+                  | cons _ _ =>
+                    simp [hpos] at hp
+                · simp [hn] at hp
+            rcases hinit with ⟨u, hu⟩
+            exact Or.inr ⟨u, tail, hu, rfl⟩
+        · cases tail with
+          | nil =>
+            by_cases hv : space = "--version"
+            · subst hv
+              simp [parseArgs, hh] at h
+            · simp [parseArgs, hh, hi, hv] at h
+          | cons action rest =>
+            have hparse :
+                parseArgs (space :: action :: rest) =
+                  match parseHelp (space :: action :: rest) with
+                  | some topic => .ok (.help topic)
+                  | none =>
+                    match parseCommand space action rest with
+                    | some cmd => .ok (.command cmd)
+                    | none => .error .usageError := by
+              simp [parseArgs]
+            rw [hparse, hh] at h
+            cases hc : parseCommand space action rest with
+            | none =>
+              simp [hc] at h
+            | some cmd' =>
+              simp [hc] at h
+              cases h
+              have hs := parseCommand_names space action rest cmd hc
+              exact Or.inl ⟨rest, by simp [hs.1, hs.2]⟩
 
 theorem okOut_contract (s : String) : StreamOk (okOut s) := by
-  simp [StreamOk, okOut]
+  simp [StreamOk, okOut, terminate]
 
-theorem errOut_contract (c : ExitCode) (s : String) (h : c ≠ .ok) : StreamOk (errOut c s) := by
+theorem errOut_contract (fmt : OutputFormat) (c : ExitCode) (s : String) (h : c ≠ .ok) :
+    StreamOk (errOut fmt c s) := by
   constructor
   · simp [errOut, h]
   · intro _
@@ -1415,7 +1626,7 @@ theorem cli_error_preserves_state (st : CliState) (env : CliEnv)
     simp []
   | ok p =>
     cases p with
-    | help =>
+    | help _ =>
       simp [stepCli, hp, okOut] at h
     | version =>
       simp [stepCli, hp, okOut] at h
@@ -1630,7 +1841,7 @@ theorem cli_path_isolation (st : CliState) (env : CliEnv) (path : String)
     simp []
   | ok p =>
     cases p with
-    | help =>
+    | help _ =>
       simp []
     | version =>
       simp []
@@ -2206,7 +2417,7 @@ theorem cli_preserves_wellFormed (st : CliState) (env : CliEnv) (hwf : CliWellFo
     simpa [hp] using hwf
   | ok p =>
     cases p with
-    | help =>
+    | help _ =>
       simpa [hp] using hwf
     | version =>
       simpa [hp] using hwf
@@ -2510,7 +2721,7 @@ theorem cli_step_append_only (st : CliState) (env : CliEnv) (path : String) :
       simp [commandPath, hp] at hpath
     | ok p =>
       cases p with
-      | help =>
+      | help _ =>
         simp [commandPath, hp] at hpath
       | version =>
         simp [commandPath, hp] at hpath
@@ -2529,7 +2740,7 @@ theorem cli_preserves_reachable (st : CliState) (env : CliEnv) (hr : CliReachabl
     simpa [hp] using hr
   | ok p =>
     cases p with
-    | help =>
+    | help _ =>
       simpa [hp] using hr
     | version =>
       simpa [hp] using hr
@@ -2792,7 +3003,8 @@ theorem cli_write_error_delegates_to_core (st : CliState) (env : CliEnv) (cmd : 
     (hslot : lookupStore st (resolveTarget env cmd.utility) = .valid s)
     (e : StoreError)
     (hfail : (execWrite st (resolveTarget env cmd.utility) s (resolveNow env cmd.utility)
-        env.freshUuid cmd).2 = errOut (exitOfStoreError e) (storeErrorMessage e)) :
+        env.freshUuid cmd).2 =
+          errOut cmd.utility.format (exitOfStoreError e) (storeErrorMessage e)) :
     (stepCli st env).1 = st ∧
       (stepCli st env).2.exitCode = exitOfStoreError e := by
   have heq : runCommand st env cmd =
@@ -2823,7 +3035,7 @@ theorem cli_read_delegates_to_core (st : CliState) (env : CliEnv) (cmd : CliCmd)
     (hparse : parseArgs env.argv = .ok (.command cmd)) (hread : cmd.isRead = true)
     (s : GraphState)
     (hslot : lookupStore st (resolveTarget env cmd.utility) = .valid s) :
-    (stepCli st env).2.stdout = some (execRead s (resolveNow env cmd.utility) cmd) ∧
+    (stepCli st env).2.stdout = some (terminate (execRead s (resolveNow env cmd.utility) cmd)) ∧
       (stepCli st env).2.exitCode = .ok := by
   cases cmd with
   | storeInit u =>
@@ -2896,15 +3108,15 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
       exact okOut_contract _
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
   | storeClock u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -2912,10 +3124,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -2923,10 +3135,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -2934,10 +3146,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -2945,10 +3157,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -2956,10 +3168,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -2967,10 +3179,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -2978,10 +3190,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -2989,10 +3201,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -3000,10 +3212,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -3011,10 +3223,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -3022,10 +3234,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
@@ -3033,10 +3245,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hsstep : step s (resolveNow env u) (.addKind k) with
@@ -3045,7 +3257,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         have hne : exitOfStoreError e ≠ .ok := by
           intro heq
           cases e <;> simp [exitOfStoreError] at heq
-        exact errOut_contract _ _ hne
+        exact errOut_contract _ _ _ hne
       | ok pair =>
         simp [execWrite, CliCmd.writeOp, hsstep]
         exact okOut_contract _
@@ -3053,10 +3265,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hsstep : step s (resolveNow env u) (.retireKind k) with
@@ -3065,7 +3277,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         have hne : exitOfStoreError e ≠ .ok := by
           intro heq
           cases e <;> simp [exitOfStoreError] at heq
-        exact errOut_contract _ _ hne
+        exact errOut_contract _ _ _ hne
       | ok pair =>
         simp [execWrite, CliCmd.writeOp, hsstep]
         exact okOut_contract _
@@ -3073,10 +3285,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hsstep : step s (resolveNow env u) (.recordNode nid k val) with
@@ -3085,7 +3297,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         have hne : exitOfStoreError e ≠ .ok := by
           intro heq
           cases e <;> simp [exitOfStoreError] at heq
-        exact errOut_contract _ _ hne
+        exact errOut_contract _ _ _ hne
       | ok pair =>
         simp [execWrite, CliCmd.writeOp, hsstep]
         exact okOut_contract _
@@ -3093,10 +3305,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hsstep : step s (resolveNow env u) (.recordNode nid kRetired none) with
@@ -3105,7 +3317,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         have hne : exitOfStoreError e ≠ .ok := by
           intro heq
           cases e <;> simp [exitOfStoreError] at heq
-        exact errOut_contract _ _ hne
+        exact errOut_contract _ _ _ hne
       | ok pair =>
         simp [execWrite, CliCmd.writeOp, hsstep]
         exact okOut_contract _
@@ -3113,10 +3325,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hsstep : step s (resolveNow env u) (.recordEdge eid src dst k) with
@@ -3125,7 +3337,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         have hne : exitOfStoreError e ≠ .ok := by
           intro heq
           cases e <;> simp [exitOfStoreError] at heq
-        exact errOut_contract _ _ hne
+        exact errOut_contract _ _ _ hne
       | ok pair =>
         simp [execWrite, CliCmd.writeOp, hsstep]
         exact okOut_contract _
@@ -3133,10 +3345,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hsstep : step s (resolveNow env u) (.recordEdge eid src dst kRetired) with
@@ -3145,7 +3357,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         have hne : exitOfStoreError e ≠ .ok := by
           intro heq
           cases e <;> simp [exitOfStoreError] at heq
-        exact errOut_contract _ _ hne
+        exact errOut_contract _ _ _ hne
       | ok pair =>
         simp [execWrite, CliCmd.writeOp, hsstep]
         exact okOut_contract _
@@ -3153,10 +3365,10 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hsstep : step s (resolveNow env u) (.retireClaim cid) with
@@ -3165,7 +3377,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         have hne : exitOfStoreError e ≠ .ok := by
           intro heq
           cases e <;> simp [exitOfStoreError] at heq
-        exact errOut_contract _ _ hne
+        exact errOut_contract _ _ _ hne
       | ok pair =>
         simp [execWrite, CliCmd.writeOp, hsstep]
         exact okOut_contract _
@@ -3173,16 +3385,16 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hexp : resolveExpiry (resolveNow env u) exp with
       | none =>
         simp [execWrite, hexp]
-        exact errOut_contract _ _ (by decide)
+        exact errOut_contract _ _ _ (by decide)
       | some expiresAt =>
         cases hsstep : step s (resolveNow env u)
             (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid env.freshUuid))) with
@@ -3191,7 +3403,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
           have hne : exitOfStoreError e ≠ .ok := by
             intro heq
             cases e <;> simp [exitOfStoreError] at heq
-          exact errOut_contract _ _ hne
+          exact errOut_contract _ _ _ hne
         | ok pair =>
           simp [execWrite, hexp, CliCmd.writeOp, hsstep]
           exact okOut_contract _
@@ -3199,16 +3411,16 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | corrupt msg =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
-      exact errOut_contract _ _ (by decide)
+      exact errOut_contract _ _ _ (by decide)
     | valid s =>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       cases hexp : resolveExpiry (resolveNow env u) exp with
       | none =>
         simp [execWrite, hexp]
-        exact errOut_contract _ _ (by decide)
+        exact errOut_contract _ _ _ (by decide)
       | some expiresAt =>
         cases hsstep : step s (resolveNow env u)
             (.transferClaim old holder expiresAt (cid.getD (normalizeUuid env.freshUuid))) with
@@ -3217,7 +3429,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
           have hne : exitOfStoreError e ≠ .ok := by
             intro heq
             cases e <;> simp [exitOfStoreError] at heq
-          exact errOut_contract _ _ hne
+          exact errOut_contract _ _ _ hne
         | ok pair =>
           simp [execWrite, hexp, CliCmd.writeOp, hsstep]
           exact okOut_contract _
@@ -3228,10 +3440,10 @@ theorem cli_exit_stream_contract (st : CliState) (env : CliEnv) :
   unfold stepCli
   cases hp : parseArgs env.argv with
   | error c =>
-    exact errOut_contract _ _ (by decide)
+    exact errOut_contract _ _ _ (by decide)
   | ok p =>
     cases p with
-    | help =>
+    | help _ =>
       exact okOut_contract _
     | version =>
       exact okOut_contract _
@@ -3242,6 +3454,48 @@ theorem parse_error_is_usage (st : CliState) (env : CliEnv)
     (h : parseArgs env.argv = .error .usageError) :
     (stepCli st env).2.exitCode = .usageError ∧ (stepCli st env).1 = st := by
   simp [stepCli, h, errOut]
+
+theorem parseHelp_leading_flag (flag : String) (xs : List String)
+    (hflag : isFlag flag = true) (hhelp : flag :: xs ≠ ["--help"]) :
+    parseHelp (flag :: xs) = none := by
+  cases xs with
+  | nil =>
+    by_cases hh : flag = "--help"
+    · exact (hhelp (by simp [hh])).elim
+    · simp [parseHelp]
+  | cons a rest =>
+    cases rest with
+    | nil =>
+      by_cases ha : a = "--help"
+      · subst ha
+        have hinit : flag ≠ "init" := by
+          intro h
+          subst h
+          simp [isFlag] at hflag
+        have hspace : isHelpSpace flag = false := by
+          unfold isHelpSpace
+          simp
+          refine ⟨⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩, ?_⟩
+          all_goals
+            intro h
+            subst h
+            simp [isFlag] at hflag
+        simp [parseHelp, hspace]
+      · simp [parseHelp, ha]
+    | cons b rest2 =>
+      cases rest2 with
+      | nil =>
+        by_cases hb : b = "--help"
+        · subst hb
+          have hleaf : isHelpLeaf flag a = false := by
+            unfold isHelpLeaf
+            split <;> first
+              | rfl
+              | (rename_i heq; cases heq; simp [isFlag] at hflag)
+          simp [parseHelp, hleaf]
+        · simp [parseHelp, hb]
+      | cons _ _ =>
+        simp [parseHelp]
 
 theorem leading_flag_usage (st : CliState) (env : CliEnv) (flag : String)
     (hflag : isFlag flag = true) (hne : env.argv.head? = some flag)
@@ -3254,17 +3508,17 @@ theorem leading_flag_usage (st : CliState) (env : CliEnv) (flag : String)
     have hx : x = flag := by
       simpa [hargv] using hne
     subst hx
+    have hph : parseHelp (x :: xs) = none :=
+      parseHelp_leading_flag x xs hflag (by simpa [hargv] using hhelp)
     cases xs with
     | nil =>
-      by_cases hh : x = "--help"
-      · exact (hhelp (by simp [hargv, hh])).elim
-      · by_cases hv : x = "--version"
-        · exact (hversion (by simp [hargv, hv])).elim
-        · have hi : x ≠ "init" := by
-            intro hx
-            subst hx
-            simp [isFlag] at hflag
-          simp [stepCli, parseArgs, hargv, hh, hv, hi, errOut]
+      by_cases hv : x = "--version"
+      · exact (hversion (by simp [hargv, hv])).elim
+      · have hi : x ≠ "init" := by
+          intro hx
+          subst hx
+          simp [isFlag] at hflag
+        simp [stepCli, parseArgs, hph, hargv, hv, hi, errOut]
     | cons action rest =>
       have hi : x ≠ "init" := by
         intro hx
@@ -3273,11 +3527,14 @@ theorem leading_flag_usage (st : CliState) (env : CliEnv) (flag : String)
       have hparse : parseArgs (x :: action :: rest) = .error .usageError := by
         have hred :
             parseArgs (x :: action :: rest) =
-              match parseCommand x action rest with
-              | some cmd => .ok (.command cmd)
-              | none => .error .usageError := by
+              match parseHelp (x :: action :: rest) with
+              | some topic => .ok (.help topic)
+              | none =>
+                match parseCommand x action rest with
+                | some cmd => .ok (.command cmd)
+                | none => .error .usageError := by
           simp [parseArgs]
-        rw [hred]
+        rw [hred, hph]
         cases hc : parseCommand x action rest with
         | none =>
           rfl
@@ -3330,7 +3587,7 @@ theorem invalid_positional_claim_retire (st : CliState) (env : CliEnv)
   have hbad : isUuid "not-a-uuid" = false := by
     decide
   have hparse : parseArgs env.argv = .error .usageError := by
-    simp [hargv, parseArgs, parseCommand, parsedFor, parseClaim, takePositionals, isFlag,
+    simp [hargv, parseArgs, parseHelp, parseCommand, parsedFor, parseClaim, takePositionals, isFlag,
       parseFlagList, emptyRaw, hbad]
   exact parse_failure_usage st env hparse
 
@@ -3340,7 +3597,7 @@ theorem invalid_positional_claim_transfer (st : CliState) (env : CliEnv)
   have hbad : isUuid "not-a-uuid" = false := by
     decide
   have hparse : parseArgs env.argv = .error .usageError := by
-    simp [hargv, parseArgs, parseCommand, parsedFor, parseClaim, takePositionals, isFlag,
+    simp [hargv, parseArgs, parseHelp, parseCommand, parsedFor, parseClaim, takePositionals, isFlag,
       parseFlagList, emptyRaw, hbad]
   exact parse_failure_usage st env hparse
 

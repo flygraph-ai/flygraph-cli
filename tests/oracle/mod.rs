@@ -7,7 +7,6 @@ const K_LEASE: &str = "flygraph:lease";
 const RESERVED_PREFIX: &str = "flygraph:";
 const DEFAULT_DB_PATH: &str = ".flygraph/flygraph.db";
 const DEFAULT_LIMIT: u64 = 4294967295;
-const HELP_TEXT: &str = "flygraph\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
 const VERSION_TEXT: &str = "flygraph 0.1.0";
 const USAGE_INVALID: &str = "USAGE: invalid arguments";
 const USAGE_OVERFLOW: &str = "USAGE: now + ttl overflow";
@@ -186,8 +185,15 @@ enum CliCmd {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+enum HelpTopic {
+    Root,
+    Space(String),
+    Leaf(String, String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Parsed {
-    Help,
+    Help(HelpTopic),
     Version,
     Command(CliCmd),
 }
@@ -1656,9 +1662,60 @@ fn parse_command(space: &str, action: &str, rest: &[String]) -> Option<CliCmd> {
     }
 }
 
+fn is_help_space(space: &str) -> bool {
+    matches!(
+        space,
+        "store" | "vocab" | "node" | "edge" | "claim" | "event"
+    )
+}
+
+fn is_help_leaf(space: &str, action: &str) -> bool {
+    matches!(
+        (space, action),
+        ("store", "init")
+            | ("store", "clock")
+            | ("vocab", "list")
+            | ("vocab", "add")
+            | ("vocab", "retire")
+            | ("node", "record")
+            | ("node", "retire")
+            | ("node", "get")
+            | ("node", "list")
+            | ("node", "unclaimed")
+            | ("node", "history")
+            | ("edge", "record")
+            | ("edge", "retire")
+            | ("edge", "get")
+            | ("edge", "list")
+            | ("claim", "acquire")
+            | ("claim", "retire")
+            | ("claim", "transfer")
+            | ("claim", "list")
+            | ("claim", "get")
+            | ("claim", "history")
+            | ("event", "list")
+    )
+}
+
+fn parse_help(argv: &[String]) -> Option<HelpTopic> {
+    match argv {
+        [flag] if flag == "--help" => Some(HelpTopic::Root),
+        [init, flag] if init == "init" && flag == "--help" => {
+            Some(HelpTopic::Leaf("store".to_string(), "init".to_string()))
+        }
+        [space, flag] if flag == "--help" && is_help_space(space) => {
+            Some(HelpTopic::Space(space.clone()))
+        }
+        [space, action, flag] if flag == "--help" && is_help_leaf(space, action) => {
+            Some(HelpTopic::Leaf(space.clone(), action.clone()))
+        }
+        _ => None,
+    }
+}
+
 fn parse_args(argv: &[String]) -> Result<Parsed, ExitCode> {
-    if argv == ["--help"] {
-        return Ok(Parsed::Help);
+    if let Some(topic) = parse_help(argv) {
+        return Ok(Parsed::Help(topic));
     }
     if argv == ["--version"] {
         return Ok(Parsed::Version);
@@ -2031,10 +2088,239 @@ fn format_lines(fmt: OutputFormat, text: &[String], json: &[String]) -> String {
     }
 }
 
+fn exit_help_lines() -> Vec<String> {
+    [
+        "0 ok",
+        "2 usage",
+        "3 not found",
+        "4 conflict",
+        "5 invariant",
+        "6 storage",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn global_flag_lines() -> Vec<String> {
+    [
+        "--db <path> default .flygraph/flygraph.db",
+        "--now <i64>",
+        "--format text|json default json",
+        "--help",
+        "--version",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn root_help_lines() -> Vec<String> {
+    let mut lines: Vec<String> = [
+        "flygraph",
+        "init",
+        "store init",
+        "store clock",
+        "vocab list",
+        "vocab add <kind>",
+        "vocab retire <kind>",
+        "node record <node_id> <kind>",
+        "node retire <node_id>",
+        "node get <node_id>",
+        "node list",
+        "node unclaimed",
+        "node history <node_id>",
+        "edge record <edge_id> <src_node_id> <dst_node_id> <kind>",
+        "edge retire <edge_id> <src_node_id> <dst_node_id>",
+        "edge get <edge_id>",
+        "edge list",
+        "claim acquire <node_id> <holder>",
+        "claim retire <claim_id>",
+        "claim transfer <claim_id> <holder>",
+        "claim list",
+        "claim get <node_id>",
+        "claim history <node_id>",
+        "event list",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    lines.extend(global_flag_lines());
+    lines.extend(exit_help_lines());
+    lines
+}
+
+fn space_help_lines(space: &str) -> Vec<String> {
+    match space {
+        "store" => vec!["store", "init", "clock"],
+        "vocab" => vec!["vocab", "list", "add <kind>", "retire <kind>"],
+        "node" => vec![
+            "node",
+            "record <node_id> <kind>",
+            "retire <node_id>",
+            "get <node_id>",
+            "list",
+            "unclaimed",
+            "history <node_id>",
+        ],
+        "edge" => vec![
+            "edge",
+            "record <edge_id> <src_node_id> <dst_node_id> <kind>",
+            "retire <edge_id> <src_node_id> <dst_node_id>",
+            "get <edge_id>",
+            "list",
+        ],
+        "claim" => vec![
+            "claim",
+            "acquire <node_id> <holder>",
+            "retire <claim_id>",
+            "transfer <claim_id> <holder>",
+            "list",
+            "get <node_id>",
+            "history <node_id>",
+        ],
+        "event" => vec!["event", "list"],
+        other => vec![other],
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn leaf_usage_line(space: &str, action: &str) -> String {
+    match (space, action) {
+        ("store", "init") => "store init".to_string(),
+        ("store", "clock") => "store clock".to_string(),
+        ("vocab", "list") => "vocab list".to_string(),
+        ("vocab", "add") => "vocab add <kind>".to_string(),
+        ("vocab", "retire") => "vocab retire <kind>".to_string(),
+        ("node", "record") => "node record <node_id> <kind>".to_string(),
+        ("node", "retire") => "node retire <node_id>".to_string(),
+        ("node", "get") => "node get <node_id>".to_string(),
+        ("node", "list") => "node list".to_string(),
+        ("node", "unclaimed") => "node unclaimed".to_string(),
+        ("node", "history") => "node history <node_id>".to_string(),
+        ("edge", "record") => {
+            "edge record <edge_id> <src_node_id> <dst_node_id> <kind>".to_string()
+        }
+        ("edge", "retire") => "edge retire <edge_id> <src_node_id> <dst_node_id>".to_string(),
+        ("edge", "get") => "edge get <edge_id>".to_string(),
+        ("edge", "list") => "edge list".to_string(),
+        ("claim", "acquire") => "claim acquire <node_id> <holder>".to_string(),
+        ("claim", "retire") => "claim retire <claim_id>".to_string(),
+        ("claim", "transfer") => "claim transfer <claim_id> <holder>".to_string(),
+        ("claim", "list") => "claim list".to_string(),
+        ("claim", "get") => "claim get <node_id>".to_string(),
+        ("claim", "history") => "claim history <node_id>".to_string(),
+        ("event", "list") => "event list".to_string(),
+        _ => format!("{space} {action}"),
+    }
+}
+
+fn leaf_flag_lines(space: &str, action: &str) -> Vec<String> {
+    let flags: &[&str] = match (space, action) {
+        ("node", "record") => &["--value <string>"],
+        ("node", "list") | ("node", "unclaimed") => &[
+            "--all-of <kind>",
+            "--none-of <kind>",
+            "--limit <nat> default 4294967295",
+        ],
+        ("edge", "list") => &["--from <node_id>", "--to <node_id>"],
+        ("claim", "acquire") | ("claim", "transfer") => {
+            &["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>"]
+        }
+        ("event", "list") => &[
+            "--after <nat> default 0",
+            "--limit <nat> default 4294967295",
+        ],
+        _ => &[],
+    };
+    flags.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn help_text(topic: &HelpTopic) -> String {
+    match topic {
+        HelpTopic::Root => join_lines(&root_help_lines()),
+        HelpTopic::Space(space) => join_lines(&space_help_lines(space)),
+        HelpTopic::Leaf(space, action) => {
+            let mut lines = vec![leaf_usage_line(space, action)];
+            lines.extend(leaf_flag_lines(space, action));
+            lines.extend(global_flag_lines());
+            lines.extend(exit_help_lines());
+            join_lines(&lines)
+        }
+    }
+}
+
+fn requested_format(argv: &[String]) -> OutputFormat {
+    let mut fmt = OutputFormat::Json;
+    let mut i = 0;
+    while i < argv.len() {
+        fmt = scan_format_at(argv, i, fmt);
+        i += 1;
+    }
+    fmt
+}
+
+fn scan_format_at(argv: &[String], i: usize, fmt: OutputFormat) -> OutputFormat {
+    if argv.get(i).map(String::as_str) != Some("--format") {
+        return fmt;
+    }
+    match argv.get(i + 1).map(String::as_str) {
+        Some("text") => OutputFormat::Text,
+        Some("json") => OutputFormat::Json,
+        _ => fmt,
+    }
+}
+
+fn error_kind(code: ExitCode) -> &'static str {
+    match code {
+        ExitCode::Ok => "OK",
+        ExitCode::UsageError => "USAGE",
+        ExitCode::NotFound => "NOT_FOUND",
+        ExitCode::Conflict => "CONFLICT",
+        ExitCode::InvariantViolation => "INVARIANT",
+        ExitCode::StorageError => "STORAGE",
+    }
+}
+
+fn strip_kind_prefix(code: ExitCode, msg: &str) -> String {
+    let prefix = format!("{}: ", error_kind(code));
+    msg.strip_prefix(&prefix).unwrap_or(msg).to_string()
+}
+
+fn render_error(fmt: OutputFormat, code: ExitCode, msg: &str) -> String {
+    match fmt {
+        OutputFormat::Text => msg.to_string(),
+        OutputFormat::Json => format!(
+            "{{\"code\":{},\"exit_code\":{},\"message\":{}}}",
+            json_escape(error_kind(code)),
+            code as u8,
+            json_escape(&strip_kind_prefix(code, msg))
+        ),
+    }
+}
+
+fn terminate(s: String) -> String {
+    if s.is_empty() { s } else { s + "\n" }
+}
+
 fn render_write_ok(fmt: OutputFormat, eid: u64) -> String {
     match fmt {
         OutputFormat::Text => eid.to_string(),
         OutputFormat::Json => format!("{{\"event_id\":{eid}}}"),
+    }
+}
+
+fn render_claim_write_ok(fmt: OutputFormat, eid: u64, claim_id: &str) -> String {
+    match fmt {
+        OutputFormat::Text => format!("{eid} {claim_id}"),
+        OutputFormat::Json => {
+            format!(
+                "{{\"event_id\":{eid},\"claim_id\":{}}}",
+                json_escape(claim_id)
+            )
+        }
     }
 }
 
@@ -2201,16 +2487,16 @@ fn render_event_list(s: &CoreState, after: u64, limit: u64, fmt: OutputFormat) -
 fn ok_out(stdout: String) -> CliOutput {
     CliOutput {
         exit_code: ExitCode::Ok,
-        stdout: Some(stdout),
+        stdout: Some(terminate(stdout)),
         stderr: None,
     }
 }
 
-fn err_out(code: ExitCode, stderr: String) -> CliOutput {
+fn err_out(fmt: OutputFormat, code: ExitCode, stderr: String) -> CliOutput {
     CliOutput {
         exit_code: code,
         stdout: None,
-        stderr: Some(stderr),
+        stderr: Some(terminate(render_error(fmt, code, &stderr))),
     }
 }
 
@@ -2286,7 +2572,11 @@ fn exec_claim_write(
     match resolve_expiry(now, exp) {
         None => (
             st.clone(),
-            err_out(ExitCode::UsageError, USAGE_OVERFLOW.to_string()),
+            err_out(
+                cmd.utility().format,
+                ExitCode::UsageError,
+                USAGE_OVERFLOW.to_string(),
+            ),
         ),
         Some(expires_at) => apply_write_op(st, path, s, now, fresh, cmd, expires_at),
     }
@@ -2315,7 +2605,11 @@ fn apply_write_op(
     match cmd.write_op(fresh, expires_at) {
         None => (
             st.clone(),
-            err_out(ExitCode::UsageError, USAGE_INVALID_WRITE.to_string()),
+            err_out(
+                cmd.utility().format,
+                ExitCode::UsageError,
+                USAGE_INVALID_WRITE.to_string(),
+            ),
         ),
         Some(op) => finish_write(st, path, s, now, cmd.utility().format, op),
     }
@@ -2329,15 +2623,24 @@ fn finish_write(
     fmt: OutputFormat,
     op: WriteOp,
 ) -> (CliState, CliOutput) {
-    match step(s, now, op) {
+    match step(s, now, op.clone()) {
         Ok((eid, s2)) => (
             st.put(path.to_string(), StoreSlot::Valid(s2)),
-            ok_out(render_write_ok(fmt, eid)),
+            ok_out(render_finished_write(fmt, eid, &op)),
         ),
         Err(e) => (
             st.clone(),
-            err_out(exit_of_store_error(&e), store_error_message(&e)),
+            err_out(fmt, exit_of_store_error(&e), store_error_message(&e)),
         ),
+    }
+}
+
+fn render_finished_write(fmt: OutputFormat, eid: u64, op: &WriteOp) -> String {
+    match op {
+        WriteOp::AcquireClaim(_, _, _, claim_id) | WriteOp::TransferClaim(_, _, _, claim_id) => {
+            render_claim_write_ok(fmt, eid, claim_id)
+        }
+        _ => render_write_ok(fmt, eid),
     }
 }
 
@@ -2376,9 +2679,16 @@ fn exec_cmd(
         (_, StoreSlot::Valid(s)) => exec_valid(st, env, cmd, path, now, &s),
         (_, StoreSlot::Missing) => (
             st.clone(),
-            err_out(ExitCode::NotFound, MISSING_DB.to_string()),
+            err_out(
+                cmd.utility().format,
+                ExitCode::NotFound,
+                MISSING_DB.to_string(),
+            ),
         ),
-        (_, StoreSlot::Corrupt(msg)) => (st.clone(), err_out(ExitCode::StorageError, msg)),
+        (_, StoreSlot::Corrupt(msg)) => (
+            st.clone(),
+            err_out(cmd.utility().format, ExitCode::StorageError, msg),
+        ),
     }
 }
 
@@ -2401,7 +2711,7 @@ fn run_command(st: &CliState, env: &CliEnv, cmd: &CliCmd) -> (CliState, CliOutpu
     let path = resolve_target(env, cmd.utility());
     let now = resolve_now(env, cmd.utility());
     match open_store(st, &path, cmd, now) {
-        Err((code, msg)) => (st.clone(), err_out(code, msg)),
+        Err((code, msg)) => (st.clone(), err_out(cmd.utility().format, code, msg)),
         Ok((st2, slot)) => exec_cmd(&st2, env, cmd, &path, now, slot),
     }
 }
@@ -2410,9 +2720,13 @@ fn step_cli(st: &CliState, env: &CliEnv) -> (CliState, CliOutput) {
     match parse_args(&env.argv) {
         Err(_) => (
             st.clone(),
-            err_out(ExitCode::UsageError, USAGE_INVALID.to_string()),
+            err_out(
+                requested_format(&env.argv),
+                ExitCode::UsageError,
+                USAGE_INVALID.to_string(),
+            ),
         ),
-        Ok(Parsed::Help) => (st.clone(), ok_out(HELP_TEXT.to_string())),
+        Ok(Parsed::Help(topic)) => (st.clone(), ok_out(help_text(&topic))),
         Ok(Parsed::Version) => (st.clone(), ok_out(VERSION_TEXT.to_string())),
         Ok(Parsed::Command(cmd)) => run_command(st, env, &cmd),
     }

@@ -53,8 +53,15 @@ pub enum CliCmd {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HelpTopic {
+    Root,
+    Space(String),
+    Leaf(String, String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Parsed {
-    Help,
+    Help(HelpTopic),
     Version,
     Command(CliCmd),
 }
@@ -126,9 +133,81 @@ impl CliCmd {
     }
 }
 
+fn is_help_space(space: &str) -> bool {
+    matches!(
+        space,
+        "store" | "vocab" | "node" | "edge" | "claim" | "event"
+    )
+}
+
+fn is_help_leaf(space: &str, action: &str) -> bool {
+    matches!(
+        (space, action),
+        ("store", "init")
+            | ("store", "clock")
+            | ("vocab", "list")
+            | ("vocab", "add")
+            | ("vocab", "retire")
+            | ("node", "record")
+            | ("node", "retire")
+            | ("node", "get")
+            | ("node", "list")
+            | ("node", "unclaimed")
+            | ("node", "history")
+            | ("edge", "record")
+            | ("edge", "retire")
+            | ("edge", "get")
+            | ("edge", "list")
+            | ("claim", "acquire")
+            | ("claim", "retire")
+            | ("claim", "transfer")
+            | ("claim", "list")
+            | ("claim", "get")
+            | ("claim", "history")
+            | ("event", "list")
+    )
+}
+
+fn parse_help(argv: &[String]) -> Option<HelpTopic> {
+    match argv {
+        [flag] if flag == "--help" => Some(HelpTopic::Root),
+        [init, flag] if init == "init" && flag == "--help" => {
+            Some(HelpTopic::Leaf("store".to_string(), "init".to_string()))
+        }
+        [space, flag] if flag == "--help" && is_help_space(space) => {
+            Some(HelpTopic::Space(space.clone()))
+        }
+        [space, action, flag] if flag == "--help" && is_help_leaf(space, action) => {
+            Some(HelpTopic::Leaf(space.clone(), action.clone()))
+        }
+        _ => None,
+    }
+}
+
+pub fn requested_format(argv: &[String]) -> OutputFormat {
+    let mut fmt = OutputFormat::Json;
+    let mut i = 0;
+    while i < argv.len() {
+        fmt = scan_format_at(argv, i, fmt);
+        i += 1;
+    }
+    fmt
+}
+
+fn scan_format_at(argv: &[String], i: usize, fmt: OutputFormat) -> OutputFormat {
+    if argv.get(i).map(String::as_str) != Some("--format") {
+        return fmt;
+    }
+    match argv.get(i + 1).map(String::as_str) {
+        Some("text") => OutputFormat::Text,
+        Some("json") => OutputFormat::Json,
+        _ => fmt,
+    }
+}
+
 pub fn parse_args(argv: &[String]) -> Result<Parsed, ()> {
-    if argv == ["--help"] {
-        return Ok(Parsed::Help);
+    if let Some(topic) = parse_help(argv) {
+        return Ok(Parsed::Help(topic));
     }
     if argv == ["--version"] {
         return Ok(Parsed::Version);

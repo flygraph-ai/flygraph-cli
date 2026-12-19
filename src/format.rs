@@ -1,6 +1,6 @@
 use flygraph_core::{Change, ClaimRow, EdgeRow, NodeRow, Recorded};
 
-pub const HELP_TEXT: &str = "flygraph\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
+use crate::args::HelpTopic;
 
 pub const VERSION_TEXT: &str = "flygraph 0.1.0";
 
@@ -74,6 +74,225 @@ pub fn render_write_ok(fmt: OutputFormat, eid: impl std::fmt::Display) -> String
     match fmt {
         OutputFormat::Text => eid.to_string(),
         OutputFormat::Json => format!("{{\"event_id\":{eid}}}"),
+    }
+}
+
+pub fn render_claim_write_ok(
+    fmt: OutputFormat,
+    eid: impl std::fmt::Display,
+    claim_id: &str,
+) -> String {
+    match fmt {
+        OutputFormat::Text => format!("{eid} {claim_id}"),
+        OutputFormat::Json => {
+            format!(
+                "{{\"event_id\":{eid},\"claim_id\":{}}}",
+                json_escape(claim_id)
+            )
+        }
+    }
+}
+
+pub fn terminate(s: String) -> String {
+    if s.is_empty() { s } else { s + "\n" }
+}
+
+fn error_kind(code: i32) -> &'static str {
+    match code {
+        2 => "USAGE",
+        3 => "NOT_FOUND",
+        4 => "CONFLICT",
+        5 => "INVARIANT",
+        _ => "STORAGE",
+    }
+}
+
+fn strip_kind_prefix(code: i32, msg: &str) -> &str {
+    let prefix = match code {
+        2 => "USAGE: ",
+        3 => "NOT_FOUND: ",
+        4 => "CONFLICT: ",
+        5 => "INVARIANT: ",
+        _ => "STORAGE: ",
+    };
+    match msg.strip_prefix(prefix) {
+        Some(rest) => rest,
+        None => msg,
+    }
+}
+
+pub fn render_error(fmt: OutputFormat, code: i32, msg: &str) -> String {
+    match fmt {
+        OutputFormat::Text => msg.to_string(),
+        OutputFormat::Json => format!(
+            "{{\"code\":{},\"exit_code\":{code},\"message\":{}}}",
+            json_escape(error_kind(code)),
+            json_escape(strip_kind_prefix(code, msg))
+        ),
+    }
+}
+
+fn exit_help_lines() -> Vec<String> {
+    [
+        "0 ok",
+        "2 usage",
+        "3 not found",
+        "4 conflict",
+        "5 invariant",
+        "6 storage",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn global_flag_lines() -> Vec<String> {
+    [
+        "--db <path> default .flygraph/flygraph.db",
+        "--now <i64>",
+        "--format text|json default json",
+        "--help",
+        "--version",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn root_help_lines() -> Vec<String> {
+    let mut lines: Vec<String> = [
+        "flygraph",
+        "init",
+        "store init",
+        "store clock",
+        "vocab list",
+        "vocab add <kind>",
+        "vocab retire <kind>",
+        "node record <node_id> <kind>",
+        "node retire <node_id>",
+        "node get <node_id>",
+        "node list",
+        "node unclaimed",
+        "node history <node_id>",
+        "edge record <edge_id> <src_node_id> <dst_node_id> <kind>",
+        "edge retire <edge_id> <src_node_id> <dst_node_id>",
+        "edge get <edge_id>",
+        "edge list",
+        "claim acquire <node_id> <holder>",
+        "claim retire <claim_id>",
+        "claim transfer <claim_id> <holder>",
+        "claim list",
+        "claim get <node_id>",
+        "claim history <node_id>",
+        "event list",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    lines.extend(global_flag_lines());
+    lines.extend(exit_help_lines());
+    lines
+}
+
+fn space_help_lines(space: &str) -> Vec<String> {
+    match space {
+        "store" => vec!["store", "init", "clock"],
+        "vocab" => vec!["vocab", "list", "add <kind>", "retire <kind>"],
+        "node" => vec![
+            "node",
+            "record <node_id> <kind>",
+            "retire <node_id>",
+            "get <node_id>",
+            "list",
+            "unclaimed",
+            "history <node_id>",
+        ],
+        "edge" => vec![
+            "edge",
+            "record <edge_id> <src_node_id> <dst_node_id> <kind>",
+            "retire <edge_id> <src_node_id> <dst_node_id>",
+            "get <edge_id>",
+            "list",
+        ],
+        "claim" => vec![
+            "claim",
+            "acquire <node_id> <holder>",
+            "retire <claim_id>",
+            "transfer <claim_id> <holder>",
+            "list",
+            "get <node_id>",
+            "history <node_id>",
+        ],
+        "event" => vec!["event", "list"],
+        other => vec![other],
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn leaf_usage_line(space: &str, action: &str) -> String {
+    match (space, action) {
+        ("store", "init") => "store init".to_string(),
+        ("store", "clock") => "store clock".to_string(),
+        ("vocab", "list") => "vocab list".to_string(),
+        ("vocab", "add") => "vocab add <kind>".to_string(),
+        ("vocab", "retire") => "vocab retire <kind>".to_string(),
+        ("node", "record") => "node record <node_id> <kind>".to_string(),
+        ("node", "retire") => "node retire <node_id>".to_string(),
+        ("node", "get") => "node get <node_id>".to_string(),
+        ("node", "list") => "node list".to_string(),
+        ("node", "unclaimed") => "node unclaimed".to_string(),
+        ("node", "history") => "node history <node_id>".to_string(),
+        ("edge", "record") => {
+            "edge record <edge_id> <src_node_id> <dst_node_id> <kind>".to_string()
+        }
+        ("edge", "retire") => "edge retire <edge_id> <src_node_id> <dst_node_id>".to_string(),
+        ("edge", "get") => "edge get <edge_id>".to_string(),
+        ("edge", "list") => "edge list".to_string(),
+        ("claim", "acquire") => "claim acquire <node_id> <holder>".to_string(),
+        ("claim", "retire") => "claim retire <claim_id>".to_string(),
+        ("claim", "transfer") => "claim transfer <claim_id> <holder>".to_string(),
+        ("claim", "list") => "claim list".to_string(),
+        ("claim", "get") => "claim get <node_id>".to_string(),
+        ("claim", "history") => "claim history <node_id>".to_string(),
+        ("event", "list") => "event list".to_string(),
+        _ => format!("{space} {action}"),
+    }
+}
+
+fn leaf_flag_lines(space: &str, action: &str) -> Vec<String> {
+    let flags: &[&str] = match (space, action) {
+        ("node", "record") => &["--value <string>"],
+        ("node", "list") | ("node", "unclaimed") => &[
+            "--all-of <kind>",
+            "--none-of <kind>",
+            "--limit <nat> default 4294967295",
+        ],
+        ("edge", "list") => &["--from <node_id>", "--to <node_id>"],
+        ("claim", "acquire") | ("claim", "transfer") => {
+            &["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>"]
+        }
+        ("event", "list") => &[
+            "--after <nat> default 0",
+            "--limit <nat> default 4294967295",
+        ],
+        _ => &[],
+    };
+    flags.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn help_text(topic: &HelpTopic) -> String {
+    match topic {
+        HelpTopic::Root => join_lines(&root_help_lines()),
+        HelpTopic::Space(space) => join_lines(&space_help_lines(space)),
+        HelpTopic::Leaf(space, action) => {
+            let mut lines = vec![leaf_usage_line(space, action)];
+            lines.extend(leaf_flag_lines(space, action));
+            lines.extend(global_flag_lines());
+            lines.extend(exit_help_lines());
+            join_lines(&lines)
+        }
     }
 }
 
