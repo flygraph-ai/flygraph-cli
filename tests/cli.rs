@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 
 const UUID: &str = "00000000-0000-0000-0000-000000000001";
-const HELP_TEXT: &str = "flygraph\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
+const HELP_TEXT: &str = "flygraph\ninit\nstore init\nstore clock\nvocab list\nvocab add <kind>\nvocab retire <kind>\nnode record <node_id> <kind>\nnode retire <node_id>\nnode get <node_id>\nnode list\nnode unclaimed\nnode history <node_id>\nedge record <edge_id> <src_node_id> <dst_node_id> <kind>\nedge retire <edge_id> <src_node_id> <dst_node_id>\nedge get <edge_id>\nedge list\nclaim acquire <node_id> <holder>\nclaim retire <claim_id>\nclaim transfer <claim_id> <holder>\nclaim list\nclaim get <node_id>\nclaim history <node_id>\nevent list\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n--version\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
 const VERSION_TEXT: &str = "flygraph 0.1.0";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -91,7 +91,11 @@ fn run_ok(cwd: &Path, argv: &[&str]) -> CliOut {
 }
 
 fn json_path(path: &str) -> String {
-    format!("{{\"path\":\"{path}\"}}")
+    format!("{{\"path\":\"{path}\"}}\n")
+}
+
+fn json_error(code: &str, exit_code: i32, message: &str) -> String {
+    format!("{{\"code\":\"{code}\",\"exit_code\":{exit_code},\"message\":\"{message}\"}}\n")
 }
 
 fn json_i64_field(json: &str, key: &str) -> i64 {
@@ -206,7 +210,10 @@ fn missing_db_on_non_init_creates_no_stray_files() {
     let dir = TempDir::new();
     let missing = run_ok(dir.path(), &["store", "clock"]);
     assert_eq!(missing.exit_code, 3);
-    assert_eq!(missing.stderr, "NOT_FOUND: database does not exist");
+    assert_eq!(
+        missing.stderr,
+        json_error("NOT_FOUND", 3, "database does not exist")
+    );
     assert!(missing.stdout.is_empty());
     assert!(!dir.path().join(".flygraph").exists());
     assert!(!dir.path().join(".flygraph/flygraph.db").exists());
@@ -224,7 +231,8 @@ fn corrupt_db_returns_storage_error() {
     let out = run_ok(dir.path(), &["store", "clock", "--db", "bad.db"]);
     assert_eq!(out.exit_code, 6);
     assert!(out.stdout.is_empty());
-    assert!(out.stderr.starts_with("STORAGE:"));
+    assert!(out.stderr.contains("\"code\":\"STORAGE\""));
+    assert!(out.stderr.ends_with('\n'));
 }
 
 fn write_empty_db(path: &Path) {
@@ -243,7 +251,10 @@ fn assert_empty_db_unchanged(path: &Path) {
 fn assert_empty_db_storage_error(out: &CliOut, path: &Path) {
     assert_eq!(out.exit_code, 6);
     assert!(out.stdout.is_empty());
-    assert_eq!(out.stderr, "STORAGE: database file is empty");
+    assert_eq!(
+        out.stderr,
+        json_error("STORAGE", 6, "database file is empty")
+    );
     assert_empty_db_unchanged(path);
 }
 
@@ -385,7 +396,7 @@ fn help_and_version_match_expected_text() {
     assert!(help.stderr.is_empty());
     let version = run_cli(dir.path(), &["--version"], None, None, None);
     assert_eq!(version.exit_code, 0);
-    assert_eq!(version.stdout, VERSION_TEXT);
+    assert_eq!(version.stdout, format!("{VERSION_TEXT}\n"));
     assert!(version.stderr.is_empty());
 }
 
@@ -484,4 +495,199 @@ proptest! {
             prop_assert!(out.stdout.is_empty());
         }
     }
+}
+
+const STORE_INIT_HELP: &str = "store init\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n--version\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
+const NODE_HELP: &str = "node\nrecord <node_id> <kind>\nretire <node_id>\nget <node_id>\nlist\nunclaimed\nhistory <node_id>\n";
+const NODE_RECORD_HELP: &str = "node record <node_id> <kind>\n--value <string>\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n--version\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
+
+fn assert_root_help(dir: &Path) {
+    let root = run_cli(dir, &["--help"], None, None, None);
+    assert_eq!(root.exit_code, 0);
+    assert_eq!(root.stdout, HELP_TEXT);
+    assert!(root.stderr.is_empty());
+    assert!(
+        root.stdout
+            .contains("--db <path> default .flygraph/flygraph.db")
+    );
+    assert!(root.stdout.contains("--format text|json default json"));
+    assert!(root.stdout.contains("0 ok"));
+    assert!(root.stdout.contains("6 storage"));
+}
+
+fn assert_space_help(dir: &Path) {
+    for space in ["store", "vocab", "node", "edge", "claim", "event"] {
+        let out = run_cli(dir, &[space, "--help"], None, None, None);
+        assert_eq!(out.exit_code, 0, "{space} --help");
+        assert!(out.stdout.starts_with(&format!("{space}\n")));
+        assert!(out.stderr.is_empty());
+    }
+    let node = run_cli(dir, &["node", "--help"], None, None, None);
+    assert_eq!(node.stdout, NODE_HELP);
+}
+
+fn assert_leaf_and_init_help(dir: &Path) {
+    let leaf = run_cli(dir, &["node", "record", "--help"], None, None, None);
+    assert_eq!(leaf.exit_code, 0);
+    assert_eq!(leaf.stdout, NODE_RECORD_HELP);
+    let init_help = run_cli(dir, &["init", "--help"], None, None, None);
+    let store_init_help = run_cli(dir, &["store", "init", "--help"], None, None, None);
+    assert_eq!(init_help.exit_code, 0);
+    assert_eq!(init_help.stdout, STORE_INIT_HELP);
+    assert_eq!(init_help.stdout, store_init_help.stdout);
+}
+
+fn assert_unknown_help(dir: &Path) {
+    let unknown = run_cli(dir, &["nope", "--help"], None, None, None);
+    assert_eq!(unknown.exit_code, 2);
+    assert!(unknown.stdout.is_empty());
+    assert_eq!(unknown.stderr, json_error("USAGE", 2, "invalid arguments"));
+}
+
+#[test]
+fn scoped_help_covers_root_space_leaf_init_and_unknown() {
+    let dir = TempDir::new();
+    assert_root_help(dir.path());
+    assert_space_help(dir.path());
+    assert_leaf_and_init_help(dir.path());
+    assert_unknown_help(dir.path());
+}
+
+fn seed_claim_node(dir: &Path) {
+    assert_eq!(run_ok(dir, &["init"]).exit_code, 0);
+    assert_eq!(run_ok(dir, &["vocab", "add", "node"]).exit_code, 0);
+    assert_eq!(run_ok(dir, &["node", "record", "n1", "node"]).exit_code, 0);
+}
+
+fn assert_acquire_claim_id(dir: &Path) {
+    let acquire = run_ok(
+        dir,
+        &[
+            "claim",
+            "acquire",
+            "n1",
+            "alice",
+            "--ttl",
+            "30",
+            "--claim-id",
+            UUID,
+        ],
+    );
+    assert_eq!(acquire.exit_code, 0);
+    assert_eq!(
+        acquire.stdout,
+        format!("{{\"event_id\":4,\"claim_id\":\"{UUID}\"}}\n")
+    );
+}
+
+fn assert_transfer_claim_ids(dir: &Path) {
+    let transfer = run_ok(
+        dir,
+        &[
+            "claim",
+            "transfer",
+            UUID,
+            "carol",
+            "--ttl",
+            "30",
+            "--claim-id",
+            "00000000-0000-0000-0000-000000000003",
+        ],
+    );
+    assert_eq!(transfer.exit_code, 0);
+    assert_eq!(
+        transfer.stdout,
+        "{\"event_id\":5,\"claim_id\":\"00000000-0000-0000-0000-000000000003\"}\n"
+    );
+    let transfer_text = run_ok(
+        dir,
+        &[
+            "claim",
+            "transfer",
+            "00000000-0000-0000-0000-000000000003",
+            "dave",
+            "--ttl",
+            "30",
+            "--claim-id",
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            "--format",
+            "text",
+        ],
+    );
+    assert_eq!(transfer_text.exit_code, 0);
+    assert_eq!(
+        transfer_text.stdout,
+        "6 aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n"
+    );
+}
+
+#[test]
+fn claim_acquire_and_transfer_print_claim_id() {
+    let dir = TempDir::new();
+    seed_claim_node(dir.path());
+    assert_acquire_claim_id(dir.path());
+    assert_transfer_claim_ids(dir.path());
+}
+
+fn assert_parse_errors(dir: &Path) {
+    let parse = run_ok(dir, &["--bogus"]);
+    assert_eq!(parse.exit_code, 2);
+    assert!(parse.stdout.is_empty());
+    assert_eq!(parse.stderr, json_error("USAGE", 2, "invalid arguments"));
+    let parse_text = run_ok(dir, &["--bogus", "--format", "text"]);
+    assert_eq!(parse_text.exit_code, 2);
+    assert_eq!(parse_text.stderr, "USAGE: invalid arguments\n");
+}
+
+fn assert_missing_errors(dir: &Path) {
+    let missing = run_ok(dir, &["store", "clock"]);
+    assert_eq!(missing.exit_code, 3);
+    assert_eq!(
+        missing.stderr,
+        json_error("NOT_FOUND", 3, "database does not exist")
+    );
+    let missing_text = run_ok(dir, &["store", "clock", "--format", "text"]);
+    assert_eq!(missing_text.stderr, "NOT_FOUND: database does not exist\n");
+}
+
+fn assert_empty_db_errors(dir: &Path) {
+    fs::write(dir.join("empty.db"), b"").expect("write empty");
+    let empty = run_ok(dir, &["store", "clock", "--db", "empty.db"]);
+    assert_eq!(empty.exit_code, 6);
+    assert!(empty.stdout.is_empty());
+    assert_eq!(
+        empty.stderr,
+        json_error("STORAGE", 6, "database file is empty")
+    );
+    let empty_text = run_ok(
+        dir,
+        &["store", "clock", "--db", "empty.db", "--format", "text"],
+    );
+    assert_eq!(empty_text.stderr, "STORAGE: database file is empty\n");
+}
+
+#[test]
+fn json_and_text_errors_cover_parse_missing_and_empty_db() {
+    let dir = TempDir::new();
+    assert_parse_errors(dir.path());
+    assert_missing_errors(dir.path());
+    assert_empty_db_errors(dir.path());
+}
+
+#[test]
+fn nonempty_streams_end_with_newline_and_errors_keep_stdout_empty() {
+    let dir = TempDir::new();
+    let help = run_ok(dir.path(), &["--help"]);
+    assert!(help.stdout.ends_with('\n'));
+    assert!(help.stderr.is_empty());
+    let version = run_ok(dir.path(), &["--version"]);
+    assert_eq!(version.stdout, "flygraph 0.1.0\n");
+    let init = run_ok(dir.path(), &["init"]);
+    assert!(init.stdout.ends_with('\n'));
+    let err = run_ok(dir.path(), &["store", "clock", "--db", "missing.db"]);
+    assert!(err.stdout.is_empty());
+    assert!(err.stderr.ends_with('\n'));
+    let listed = run_ok(dir.path(), &["node", "list"]);
+    assert_eq!(listed.exit_code, 0);
+    assert_eq!(listed.stdout, "[]\n");
 }
