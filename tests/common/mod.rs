@@ -117,17 +117,30 @@ pub fn run_cli_bin(
     }
 }
 
+fn remove_store_files(full: &Path) {
+    let _ = fs::remove_file(full);
+    let _ = fs::remove_file(sidecar(full, "-wal"));
+    let _ = fs::remove_file(sidecar(full, "-shm"));
+}
+
+fn sidecar(full: &Path, suffix: &str) -> PathBuf {
+    let mut path = full.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 pub fn apply_setup_on_disk(root: &Path, setup: &StoreSetup) {
     match setup {
         StoreSetup::Missing(path) => {
             let full = resolve_under(root, path);
-            let _ = fs::remove_file(&full);
+            remove_store_files(&full);
         }
         StoreSetup::Corrupt(path, msg) => {
             let full = resolve_under(root, path);
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent).expect("create corrupt parent");
             }
+            remove_store_files(&full);
             fs::write(&full, msg.as_bytes()).expect("write corrupt store");
         }
         StoreSetup::Init(path, now) => {
@@ -139,6 +152,7 @@ pub fn apply_setup_on_disk(root: &Path, setup: &StoreSetup) {
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent).expect("create init parent");
             }
+            remove_store_files(&full);
             GraphStore::open(&full).expect("init store on disk");
         }
     }

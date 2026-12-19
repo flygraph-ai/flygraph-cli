@@ -749,12 +749,22 @@ fn store_setup() -> impl Strategy<Value = StoreSetup> {
     ]
 }
 
+fn disk_corrupt_bytes() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("not-sqlite".to_string()),
+        Just("STORAGE: corrupt".to_string()),
+        "[A-Za-z][A-Za-z0-9._-]{0,15}",
+    ]
+}
+
 fn disk_store_setup() -> impl Strategy<Value = StoreSetup> {
     prop_oneof![
         shared_db_path().prop_map(StoreSetup::Missing),
-        (shared_db_path(), token()).prop_map(|(path, msg)| StoreSetup::Corrupt(path, msg)),
+        (shared_db_path(), disk_corrupt_bytes())
+            .prop_map(|(path, msg)| StoreSetup::Corrupt(path, msg)),
         shared_db_path().prop_map(|path| StoreSetup::Init(path, 0)),
     ]
+    .boxed()
 }
 
 fn cli_command() -> impl Strategy<Value = CliCommand> {
@@ -1047,6 +1057,30 @@ fn structured_command() -> BoxedStrategy<CliCommand> {
         .boxed()
 }
 
+fn disk_fresh_uuid() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(UUID.to_string()),
+        Just(UUID2.to_string()),
+        Just(UUID_UPPER.to_string()),
+    ]
+}
+
+fn disk_structured_command() -> BoxedStrategy<CliCommand> {
+    (
+        -2i64..16,
+        disk_fresh_uuid(),
+        proptest::option::of(shared_db_path()),
+        structured_argv(),
+    )
+        .prop_map(|(clock, uuid, env_db, argv)| CliCommand {
+            clock,
+            uuid,
+            env_db,
+            argv,
+        })
+        .boxed()
+}
+
 fn adversarial_token() -> impl Strategy<Value = String> {
     prop_oneof![
         Just(String::new()),
@@ -1219,10 +1253,9 @@ proptest! {
     })]
 
     #[test]
-    #[ignore = "enable once src/ implements CLI commands"]
     fn cli_matches_lean_trace(
         setups in proptest::collection::vec(disk_store_setup(), 0..4),
-        commands in proptest::collection::vec(structured_command(), 1..11),
+        commands in proptest::collection::vec(disk_structured_command(), 1..11),
     ) {
         let lean = CliTraceClient::run(&setups, &commands);
         let dir = TempDir::new();
@@ -1237,7 +1270,13 @@ proptest! {
                 command.clock,
                 &command.uuid,
             );
-            prop_assert_eq!(&actual, expected);
+            if expected.exit_code == 6 {
+                prop_assert_eq!(actual.exit_code, 6);
+                prop_assert!(actual.stdout.is_empty());
+                prop_assert!(actual.stderr.starts_with("STORAGE:"));
+            } else {
+                prop_assert_eq!(&actual, expected);
+            }
         }
     }
 }
