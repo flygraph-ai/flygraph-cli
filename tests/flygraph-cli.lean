@@ -2,7 +2,7 @@ namespace FlygraphCliSpec
 
 open GraphStoreSpec
 
-def defaultDbPath : String := "flygraph.db"
+def defaultDbPath : String := ".flygraph/flygraph.db"
 
 def defaultLimit : Nat := 4294967295
 
@@ -251,6 +251,12 @@ def CliCmd.isRead : CliCmd → Bool
   | .claimHistory _ _ => true
   | .eventList _ _ _ => true
 
+def lowerHexChar (c : Char) : Char :=
+  if 'A' ≤ c && c ≤ 'F' then Char.ofNat (c.toNat + 32) else c
+
+def normalizeUuid (s : String) : String :=
+  String.ofList (s.toList.map lowerHexChar)
+
 def CliCmd.writeOp (cmd : CliCmd) (claimId : ClaimId) (expiresAt : Timestamp) : Option WriteOp :=
   match cmd with
   | .vocabAdd k _ => some (.addKind k)
@@ -259,10 +265,10 @@ def CliCmd.writeOp (cmd : CliCmd) (claimId : ClaimId) (expiresAt : Timestamp) : 
   | .nodeRetire nid _ => some (.recordNode nid kRetired none)
   | .edgeRecord eid src dst k _ => some (.recordEdge eid src dst k)
   | .edgeRetire eid src dst _ => some (.recordEdge eid src dst kRetired)
-  | .claimAcquire nid holder _ cid _ => some (.acquireClaim nid holder expiresAt (cid.getD claimId))
+  | .claimAcquire nid holder _ cid _ => some (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid claimId)))
   | .claimRetire cid _ => some (.retireClaim cid)
   | .claimTransfer old holder _ cid _ =>
-      some (.transferClaim old holder expiresAt (cid.getD claimId))
+      some (.transferClaim old holder expiresAt (cid.getD (normalizeUuid claimId)))
   | _ => none
 
 inductive Parsed where
@@ -378,7 +384,7 @@ def parseFlagList : List String → RawFlags → Option RawFlags
     | "--claim-id", v :: more =>
       if !isUuid v then none
       else
-        match setOnce raw.claimId v with
+        match setOnce raw.claimId (normalizeUuid v) with
         | some claimId => parseFlagList more { raw with claimId := claimId }
         | none => none
     | "--after", v :: more =>
@@ -493,12 +499,12 @@ def parseClaim (action : String) (pos flags : List String) : Option CliCmd :=
         | none => none
       else none
     | "retire", [cid] =>
-      if isUuid cid && noCommandFlags raw then some (.claimRetire cid u) else none
+      if isUuid cid && noCommandFlags raw then some (.claimRetire (normalizeUuid cid) u) else none
     | "transfer", [oldCid, holder] =>
       if isUuid oldCid && raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
           raw.fromNode.isNone && raw.toNode.isNone && raw.after.isNone then
         match expiryOf raw with
-        | some exp => some (.claimTransfer oldCid holder exp raw.claimId u)
+        | some exp => some (.claimTransfer (normalizeUuid oldCid) holder exp raw.claimId u)
         | none => none
       else none
     | "list", [] =>
@@ -542,6 +548,10 @@ def parseArgs (argv : List String) : Except ExitCode Parsed :=
   match argv with
   | "--help" :: [] => .ok .help
   | "--version" :: [] => .ok .version
+  | "init" :: rest =>
+    match parseStore "init" (takePositionals rest).1 (takePositionals rest).2 with
+    | some cmd => .ok (.command cmd)
+    | none => .error .usageError
   | space :: action :: rest =>
     match parseCommand space action rest with
     | some cmd => .ok (.command cmd)
@@ -659,6 +669,7 @@ def formatLines (fmt : OutputFormat) (text : List String) (json : List String) :
 def helpText : String :=
   joinLines
     [ "flygraph-cli"
+    , "init"
     , "store init|clock"
     , "vocab list|add|retire"
     , "node record|retire|get|list|unclaimed|history"
@@ -778,11 +789,11 @@ def execWrite (st : CliState) (path : String) (s : GraphState) (now : Timestamp)
       | .ok (eid, s') => (putStore st path (.valid s'), okOut (renderWriteOk fmt eid))
       | .error e => (st, errOut (exitOfStoreError e) (storeErrorMessage e))
 
-def openStore (st : CliState) (path : String) (cmd : CliCmd) (now : Timestamp) :
+def openStore (st : CliState) (path : String) (cmd : CliCmd) (_now : Timestamp) :
     Except (ExitCode × String) (CliState × StoreSlot) :=
   match cmd, lookupStore st path with
   | .storeInit _, .missing =>
-    let s := GraphState.init now
+    let s := GraphState.init 0
     .ok (putStore st path (.valid s), .valid s)
   | .storeInit _, .valid s => .ok (st, .valid s)
   | .storeInit _, .corrupt msg => .error (.storageError, msg)
@@ -935,6 +946,7 @@ theorem parseArgs_help (argv : List String) :
     · rfl
     · cases h
     · split at h <;> cases h
+    · split at h <;> cases h
     · cases h
   · intro h
     subst h
@@ -949,6 +961,7 @@ theorem parseArgs_version (argv : List String) :
     · cases h
     · rfl
     · split at h <;> cases h
+    · split at h <;> cases h
     · cases h
   · intro h
     subst h
@@ -960,7 +973,8 @@ theorem parse_requires_space_then_action (argv : List String) (p : Parsed)
     | .help => argv = ["--help"]
     | .version => argv = ["--version"]
     | .command cmd =>
-      ∃ rest, argv = cmd.spaceName :: cmd.actionName :: rest := by
+      (∃ rest, argv = cmd.spaceName :: cmd.actionName :: rest) ∨
+        (∃ u rest, cmd = .storeInit u ∧ argv = "init" :: rest) := by
   cases p with
   | help =>
     exact (parseArgs_help argv).mp h
@@ -971,31 +985,64 @@ theorem parse_requires_space_then_action (argv : List String) (p : Parsed)
     | nil =>
       cases h
     | cons space tail =>
-      cases tail with
-      | nil =>
-        by_cases hh : space = "--help"
-        · subst hh
-          simp [parseArgs] at h
-        · by_cases hv : space = "--version"
-          · subst hv
-            simp [parseArgs] at h
-          · simp [parseArgs, hh, hv] at h
-      | cons action rest =>
+      by_cases hi : space = "init"
+      · subst hi
         have hparse :
-            parseArgs (space :: action :: rest) =
-              match parseCommand space action rest with
+            parseArgs ("init" :: tail) =
+              match parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
               | some cmd => .ok (.command cmd)
               | none => .error .usageError := by
           simp [parseArgs]
         rw [hparse] at h
-        cases hc : parseCommand space action rest with
+        cases hp : parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
         | none =>
-          simp [hc] at h
+          simp [hp] at h
         | some cmd' =>
-          simp [hc] at h
+          simp [hp] at h
           cases h
-          have hs := parseCommand_names space action rest cmd hc
-          exact ⟨rest, by simp [hs.1, hs.2]⟩
+          have hinit : ∃ u, cmd = .storeInit u := by
+            unfold parseStore at hp
+            cases hf : parseFlagList (takePositionals tail).2 emptyRaw with
+            | none =>
+              simp [hf] at hp
+            | some raw =>
+              simp [hf] at hp
+              by_cases hn : noCommandFlags raw = true
+              · simp [hn] at hp
+                cases hpos : (takePositionals tail).1 with
+                | nil =>
+                  simp [hpos] at hp
+                  exact ⟨utilityOf raw, hp.symm⟩
+                | cons _ _ =>
+                  simp [hpos] at hp
+              · simp [hn] at hp
+          rcases hinit with ⟨u, hu⟩
+          exact Or.inr ⟨u, tail, hu, rfl⟩
+      · cases tail with
+        | nil =>
+          by_cases hh : space = "--help"
+          · subst hh
+            simp [parseArgs] at h
+          · by_cases hv : space = "--version"
+            · subst hv
+              simp [parseArgs] at h
+            · simp [parseArgs, hh, hv, hi] at h
+        | cons action rest =>
+          have hparse :
+              parseArgs (space :: action :: rest) =
+                match parseCommand space action rest with
+                | some cmd => .ok (.command cmd)
+                | none => .error .usageError := by
+            simp [parseArgs]
+          rw [hparse] at h
+          cases hc : parseCommand space action rest with
+          | none =>
+            simp [hc] at h
+          | some cmd' =>
+            simp [hc] at h
+            cases h
+            have hs := parseCommand_names space action rest cmd hc
+            exact Or.inl ⟨rest, by simp [hs.1, hs.2]⟩
 
 theorem okOut_contract (s : String) : StreamOk (okOut s) := by
   simp [StreamOk, okOut]
@@ -1044,7 +1091,7 @@ theorem execWrite_path_isolation (st : CliState) (target : String) (s : GraphSta
     | none =>
       simp [hexp]
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep]
       | ok pair =>
@@ -1057,7 +1104,7 @@ theorem execWrite_path_isolation (st : CliState) (target : String) (s : GraphSta
     | none =>
       simp [hexp]
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep]
       | ok pair =>
@@ -1145,7 +1192,7 @@ theorem execWrite_error_state (st : CliState) (path : String) (s : GraphState)
     | none =>
       simp [hexp]
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep]
       | ok pair =>
@@ -1155,7 +1202,7 @@ theorem execWrite_error_state (st : CliState) (path : String) (s : GraphState)
     | none =>
       simp [hexp]
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep]
       | ok pair =>
@@ -1606,7 +1653,7 @@ theorem execWrite_preserves_wf (st : CliState) (path : String) (s : GraphState)
     | none =>
       simpa [hexp] using hwf
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simpa [hexp, CliCmd.writeOp, hsstep] using hwf
       | ok pair =>
@@ -1620,7 +1667,7 @@ theorem execWrite_preserves_wf (st : CliState) (path : String) (s : GraphState)
     | none =>
       simpa [hexp] using hwf
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simpa [hexp, CliCmd.writeOp, hsstep] using hwf
       | ok pair =>
@@ -1891,7 +1938,7 @@ theorem execWrite_preserves_reachable (st : CliState) (path : String) (s : Graph
     | none =>
       simpa [hexp] using hr
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simpa [hexp, CliCmd.writeOp, hsstep] using hr
       | ok pair =>
@@ -1905,7 +1952,7 @@ theorem execWrite_preserves_reachable (st : CliState) (path : String) (s : Graph
     | none =>
       simpa [hexp] using hr
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simpa [hexp, CliCmd.writeOp, hsstep] using hr
       | ok pair =>
@@ -2178,7 +2225,7 @@ theorem execWrite_append_only (st : CliState) (path : String) (s : GraphState)
       simp [hexp, hslot, slotAppendOnly]
       exact isAppendOnly_refl s
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep, hslot, slotAppendOnly]
         exact isAppendOnly_refl s
@@ -2193,7 +2240,7 @@ theorem execWrite_append_only (st : CliState) (path : String) (s : GraphState)
       simp [hexp, hslot, slotAppendOnly]
       exact isAppendOnly_refl s
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep, hslot, slotAppendOnly]
         exact isAppendOnly_refl s
@@ -2607,14 +2654,14 @@ theorem execWrite_delegates (st : CliState) (path : String) (s : GraphState)
     | none =>
       simp [execWrite, hexp, errOut] at hok
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [execWrite, hexp, CliCmd.writeOp, hsstep, errOut] at hok
         cases e <;> simp [exitOfStoreError] at hok
       | ok pair =>
         cases pair with
         | mk eid s' =>
-          refine ⟨.acquireClaim nid holder expiresAt (cid.getD fresh), eid, s', ?_, hsstep, ?_⟩
+          refine ⟨.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh)), eid, s', ?_, hsstep, ?_⟩
           · simp [CliCmd.writeOp, hexp]
           · simp [execWrite, hexp, CliCmd.writeOp, hsstep, lookup_put_same]
   | claimTransfer old holder exp cid u =>
@@ -2622,14 +2669,14 @@ theorem execWrite_delegates (st : CliState) (path : String) (s : GraphState)
     | none =>
       simp [execWrite, hexp, errOut] at hok
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [execWrite, hexp, CliCmd.writeOp, hsstep, errOut] at hok
         cases e <;> simp [exitOfStoreError] at hok
       | ok pair =>
         cases pair with
         | mk eid s' =>
-          refine ⟨.transferClaim old holder expiresAt (cid.getD fresh), eid, s', ?_, hsstep, ?_⟩
+          refine ⟨.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh)), eid, s', ?_, hsstep, ?_⟩
           · simp [CliCmd.writeOp, hexp]
           · simp [execWrite, hexp, CliCmd.writeOp, hsstep, lookup_put_same]
 
@@ -2764,7 +2811,7 @@ theorem cli_store_init_missing (st : CliState) (env : CliEnv) (u : UtilityFlags)
     (hparse : parseArgs env.argv = .ok (.command (.storeInit u)))
     (hmiss : lookupStore st (resolveTarget env u) = .missing) :
     lookupStore (stepCli st env).1 (resolveTarget env u) =
-      .valid (GraphState.init (resolveNow env u)) ∧
+      .valid (GraphState.init 0) ∧
       (stepCli st env).2.exitCode = .ok := by
   simp [stepCli, hparse, runCommand, openStore, hmiss, execCmd, CliCmd.utility, lookup_put_same, okOut]
 
@@ -3138,7 +3185,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         exact errOut_contract _ _ (by decide)
       | some expiresAt =>
         cases hsstep : step s (resolveNow env u)
-            (.acquireClaim nid holder expiresAt (cid.getD env.freshUuid)) with
+            (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid env.freshUuid))) with
         | error e =>
           simp [execWrite, hexp, CliCmd.writeOp, hsstep]
           have hne : exitOfStoreError e ≠ .ok := by
@@ -3164,7 +3211,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         exact errOut_contract _ _ (by decide)
       | some expiresAt =>
         cases hsstep : step s (resolveNow env u)
-            (.transferClaim old holder expiresAt (cid.getD env.freshUuid)) with
+            (.transferClaim old holder expiresAt (cid.getD (normalizeUuid env.freshUuid))) with
         | error e =>
           simp [execWrite, hexp, CliCmd.writeOp, hsstep]
           have hne : exitOfStoreError e ≠ .ok := by
@@ -3213,13 +3260,27 @@ theorem leading_flag_usage (st : CliState) (env : CliEnv) (flag : String)
       · exact (hhelp (by simp [hargv, hh])).elim
       · by_cases hv : x = "--version"
         · exact (hversion (by simp [hargv, hv])).elim
-        · simp [stepCli, parseArgs, hargv, hh, hv, errOut]
+        · have hi : x ≠ "init" := by
+            intro hx
+            subst hx
+            simp [isFlag] at hflag
+          simp [stepCli, parseArgs, hargv, hh, hv, hi, errOut]
     | cons action rest =>
+      have hi : x ≠ "init" := by
+        intro hx
+        subst hx
+        simp [isFlag] at hflag
       have hparse : parseArgs (x :: action :: rest) = .error .usageError := by
-        unfold parseArgs
+        have hred :
+            parseArgs (x :: action :: rest) =
+              match parseCommand x action rest with
+              | some cmd => .ok (.command cmd)
+              | none => .error .usageError := by
+          simp [parseArgs]
+        rw [hred]
         cases hc : parseCommand x action rest with
         | none =>
-          simp [hc]
+          rfl
         | some cmd =>
           have hs := parseCommand_names x action rest cmd hc
           have hspace : cmd.spaceName = x := hs.1

@@ -5,9 +5,9 @@ use crate::common::{CliCommand, CliTraceOutput, StoreSetup};
 const K_RETIRED: &str = "flygraph:retired";
 const K_LEASE: &str = "flygraph:lease";
 const RESERVED_PREFIX: &str = "flygraph:";
-const DEFAULT_DB_PATH: &str = "flygraph.db";
+const DEFAULT_DB_PATH: &str = ".flygraph/flygraph.db";
 const DEFAULT_LIMIT: u64 = 4294967295;
-const HELP_TEXT: &str = "flygraph-cli\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
+const HELP_TEXT: &str = "flygraph-cli\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
 const VERSION_TEXT: &str = "flygraph-cli 0.1.0";
 const USAGE_INVALID: &str = "USAGE: invalid arguments";
 const USAGE_OVERFLOW: &str = "USAGE: now + ttl overflow";
@@ -1079,6 +1079,18 @@ fn uuid_hex_range(cs: &[char], start: usize, end: usize) -> bool {
         .unwrap_or(false)
 }
 
+fn lower_hex_char(c: char) -> char {
+    if ('A'..='F').contains(&c) {
+        ((c as u8) + 32) as char
+    } else {
+        c
+    }
+}
+
+fn normalize_uuid(s: &str) -> String {
+    s.chars().map(lower_hex_char).collect()
+}
+
 fn take_positionals(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut pos = Vec::new();
     for (i, arg) in args.iter().enumerate() {
@@ -1298,7 +1310,7 @@ fn set_claim_id(value: &str, raw: &mut RawFlags) -> Option<()> {
     if !is_uuid(value) {
         return None;
     }
-    raw.claim_id = set_once(&raw.claim_id, value.to_string())?;
+    raw.claim_id = set_once(&raw.claim_id, normalize_uuid(value))?;
     Some(())
 }
 
@@ -1554,7 +1566,7 @@ fn parse_claim_retire(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
     if !is_uuid(cid) || !no_command_flags(raw) {
         return None;
     }
-    Some(CliCmd::ClaimRetire(cid.clone(), utility_of(raw)))
+    Some(CliCmd::ClaimRetire(normalize_uuid(cid), utility_of(raw)))
 }
 
 fn parse_claim_transfer(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
@@ -1566,7 +1578,7 @@ fn parse_claim_transfer(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
     }
     let exp = expiry_of(raw)?;
     Some(CliCmd::ClaimTransfer(
-        old.clone(),
+        normalize_uuid(old),
         holder.clone(),
         exp,
         raw.claim_id.clone(),
@@ -1651,7 +1663,20 @@ fn parse_args(argv: &[String]) -> Result<Parsed, ExitCode> {
     if argv == ["--version"] {
         return Ok(Parsed::Version);
     }
+    if let Some((head, rest)) = argv.split_first()
+        && head == "init"
+    {
+        return parse_init_alias(rest);
+    }
     parse_space_action(argv)
+}
+
+fn parse_init_alias(rest: &[String]) -> Result<Parsed, ExitCode> {
+    let (pos, flags) = take_positionals(rest);
+    match parse_store("init", &pos, &flags) {
+        Some(cmd) => Ok(Parsed::Command(cmd)),
+        None => Err(ExitCode::UsageError),
+    }
 }
 
 fn parse_space_action(argv: &[String]) -> Result<Parsed, ExitCode> {
@@ -1779,14 +1804,14 @@ impl CliCmd {
                 nid.clone(),
                 holder.clone(),
                 expires_at,
-                cid.clone().unwrap_or_else(|| claim_id.to_string()),
+                cid.clone().unwrap_or_else(|| normalize_uuid(claim_id)),
             )),
             Self::ClaimRetire(cid, _) => Some(WriteOp::RetireClaim(cid.clone())),
             Self::ClaimTransfer(old, holder, _, cid, _) => Some(WriteOp::TransferClaim(
                 old.clone(),
                 holder.clone(),
                 expires_at,
-                cid.clone().unwrap_or_else(|| claim_id.to_string()),
+                cid.clone().unwrap_or_else(|| normalize_uuid(claim_id)),
             )),
             _ => None,
         }
@@ -2320,11 +2345,11 @@ fn open_store(
     st: &CliState,
     path: &str,
     cmd: &CliCmd,
-    now: i64,
+    _now: i64,
 ) -> Result<(CliState, StoreSlot), (ExitCode, String)> {
     match (cmd, st.lookup(path)) {
         (CliCmd::StoreInit(_), StoreSlot::Missing) => {
-            let s = CoreState::init(now);
+            let s = CoreState::init(0);
             let st2 = st.put(path.to_string(), StoreSlot::Valid(s.clone()));
             Ok((st2, StoreSlot::Valid(s)))
         }
