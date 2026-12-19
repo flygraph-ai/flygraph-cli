@@ -227,6 +227,94 @@ fn corrupt_db_returns_storage_error() {
     assert!(out.stderr.starts_with("STORAGE:"));
 }
 
+fn write_empty_db(path: &Path) {
+    fs::write(path, b"").expect("write empty db");
+}
+
+fn assert_empty_db_unchanged(path: &Path) {
+    let meta = fs::metadata(path).expect("empty db metadata");
+    assert_eq!(meta.len(), 0);
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let shm = PathBuf::from(format!("{}-shm", path.display()));
+    assert!(!wal.exists());
+    assert!(!shm.exists());
+}
+
+fn assert_empty_db_storage_error(out: &CliOut, path: &Path) {
+    assert_eq!(out.exit_code, 6);
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, "STORAGE: database file is empty");
+    assert_empty_db_unchanged(path);
+}
+
+#[test]
+fn empty_db_file_on_read_commands_is_storage_error_and_unchanged() {
+    let dir = TempDir::new();
+    let path = dir.path().join("empty.db");
+    write_empty_db(&path);
+    let clock = run_ok(dir.path(), &["store", "clock", "--db", "empty.db"]);
+    assert_empty_db_storage_error(&clock, &path);
+    let listed = run_ok(dir.path(), &["node", "list", "--db", "empty.db"]);
+    assert_empty_db_storage_error(&listed, &path);
+}
+
+#[test]
+fn empty_db_file_on_non_init_writes_is_storage_error_and_unchanged() {
+    let dir = TempDir::new();
+    let path = dir.path().join("empty.db");
+    write_empty_db(&path);
+    let vocab = run_ok(dir.path(), &["vocab", "add", "k", "--db", "empty.db"]);
+    assert_empty_db_storage_error(&vocab, &path);
+    let record = run_ok(
+        dir.path(),
+        &["node", "record", "n1", "k", "--db", "empty.db"],
+    );
+    assert_empty_db_storage_error(&record, &path);
+}
+
+#[test]
+fn init_and_store_init_accept_existing_empty_file() {
+    let init_dir = TempDir::new();
+    let init_path = init_dir.path().join("a.db");
+    write_empty_db(&init_path);
+    let init = run_ok(init_dir.path(), &["init", "--db", "a.db"]);
+    assert_eq!(init.exit_code, 0);
+    let init_clock = run_ok(init_dir.path(), &["store", "clock", "--db", "a.db"]);
+    assert_eq!(init_clock.exit_code, 0);
+
+    let store_dir = TempDir::new();
+    let store_path = store_dir.path().join("b.db");
+    write_empty_db(&store_path);
+    let store = run_ok(store_dir.path(), &["store", "init", "--db", "b.db"]);
+    assert_eq!(store.exit_code, 0);
+    let store_clock = run_ok(store_dir.path(), &["store", "clock", "--db", "b.db"]);
+    assert_eq!(store_clock.exit_code, 0);
+}
+
+#[test]
+fn empty_db_file_via_env_and_default_path() {
+    let env_dir = TempDir::new();
+    let env_path = env_dir.path().join("empty.db");
+    write_empty_db(&env_path);
+    let env = run_cli(
+        env_dir.path(),
+        &["store", "clock"],
+        Some("empty.db"),
+        Some(1),
+        Some(UUID),
+    );
+    assert_eq!(env.exit_code, 6);
+    assert_empty_db_unchanged(&env_path);
+
+    let default_dir = TempDir::new();
+    fs::create_dir_all(default_dir.path().join(".flygraph")).expect("create .flygraph");
+    let default_path = default_dir.path().join(".flygraph/flygraph.db");
+    write_empty_db(&default_path);
+    let default = run_ok(default_dir.path(), &["store", "clock"]);
+    assert_eq!(default.exit_code, 6);
+    assert_empty_db_unchanged(&default_path);
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
