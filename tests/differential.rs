@@ -77,7 +77,7 @@ fn lean_trace_init_and_command_sequence() {
     assert_eq!(outputs[2].stdout, nl("{\"event_id\":3}"));
     assert_eq!(outputs[3].exit_code, 0);
     assert!(outputs[3].stdout.contains("n1"));
-    assert_eq!(outputs[4].stdout, nl("flygraph 0.1.0"));
+    assert_eq!(outputs[4].stdout, nl("flygraph 0.1.1"));
 }
 
 #[test]
@@ -187,7 +187,7 @@ fn lean_trace_corrupt_message_with_separator_then_version() {
     assert_eq!(outputs[0].exit_code, 6);
     assert_eq!(outputs[0].stderr, json_error("STORAGE", 6, "---"));
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, nl("flygraph 0.1.0"));
+    assert_eq!(outputs[1].stdout, nl("flygraph 0.1.1"));
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn lean_trace_init_db_separator_then_version() {
     assert_eq!(outputs[0].exit_code, 0);
     assert_eq!(outputs[0].stdout, nl("{\"path\":\"---\"}"));
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, nl("flygraph 0.1.0"));
+    assert_eq!(outputs[1].stdout, nl("flygraph 0.1.1"));
 }
 
 #[test]
@@ -218,9 +218,16 @@ fn lean_trace_invalid_args() {
             cmd(1, None, &["--help", "extra"]),
         ],
     );
-    for output in outputs {
+    let messages = [
+        "missing command",
+        "unknown command: nope",
+        "missing argument: action",
+        "flag not allowed: --limit",
+        "unknown command: extra",
+    ];
+    for (output, message) in outputs.iter().zip(messages) {
         assert_eq!(output.exit_code, 2);
-        assert_eq!(output.stderr, json_error("USAGE", 2, "invalid arguments"));
+        assert_eq!(output.stderr, json_error("USAGE", 2, message));
     }
 }
 
@@ -1319,5 +1326,101 @@ proptest! {
                 prop_assert_eq!(&actual, expected);
             }
         }
+    }
+}
+
+#[test]
+fn lean_trace_specific_usage_and_cli_ergonomics() {
+    let outputs = run_ok(
+        &[StoreSetup::Init("graph.db".into(), 1)],
+        &[
+            cmd(1, Some("graph.db"), &["--bogus"]),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["vocab", "list", "--db", "a.db", "--db", "b.db"],
+            ),
+            cmd(1, Some("graph.db"), &["claim", "acquire", "n1", "agent-1"]),
+            cmd(1, Some("graph.db"), &["store", "clock", "--format=json"]),
+            cmd(1, None, &["--db", "graph.db", "store", "clock"]),
+            cmd(1, Some("graph.db"), &["-h"]),
+            cmd(1, Some("graph.db"), &["-V"]),
+            cmd(1, Some("graph.db"), &["help", "claim", "acquire"]),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["node", "list", "--format", "text", "--help"],
+            ),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["--db", "a", "store", "clock", "--db", "b"],
+            ),
+            cmd(1, Some("graph.db"), &["vocab", "add", "node"]),
+            cmd(
+                2,
+                Some("graph.db"),
+                &["node", "record", "n1", "node", "--value", "--a=b"],
+            ),
+        ],
+    );
+    assert_eq!(
+        outputs[0].stderr,
+        json_error("USAGE", 2, "unknown flag: --bogus")
+    );
+    assert_eq!(
+        outputs[1].stderr,
+        json_error("USAGE", 2, "duplicate flag: --db")
+    );
+    assert_eq!(
+        outputs[2].stderr,
+        json_error("USAGE", 2, "missing required flag: --ttl or --expires-at")
+    );
+    assert_ergonomic_outputs(&outputs);
+}
+
+fn assert_ergonomic_outputs(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[3].exit_code, 0);
+    assert_eq!(outputs[4].exit_code, 0);
+    assert!(outputs[5].stdout.contains("\n-h\n"));
+    assert_eq!(outputs[6].stdout, nl("flygraph 0.1.1"));
+    assert!(
+        outputs[7]
+            .stdout
+            .contains("exactly one of --ttl <i64> or --expires-at <i64> is required")
+    );
+    assert!(outputs[8].stdout.starts_with("node list\n"));
+    assert_eq!(
+        outputs[9].stderr,
+        json_error("USAGE", 2, "duplicate flag: --db")
+    );
+    assert_eq!(outputs[10].exit_code, 0);
+    assert_eq!(outputs[11].exit_code, 0);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 16,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn oracle_lean_flag_equals_and_leading_db(path in "[a-z]{1,6}\\.db") {
+        let spaced = assert_oracle_lean(
+            &[StoreSetup::Missing(path.clone())],
+            &[
+                cmd(1, None, &["init", "--db", &path]),
+                cmd(1, None, &["store", "clock", "--db", &path]),
+            ],
+        );
+        let equals = assert_oracle_lean(
+            &[StoreSetup::Missing(path.clone())],
+            &[
+                cmd(1, None, &["init", &format!("--db={path}")]),
+                cmd(1, None, &[&format!("--db={path}"), "store", "clock"]),
+            ],
+        );
+        prop_assert_eq!(spaced, equals);
     }
 }

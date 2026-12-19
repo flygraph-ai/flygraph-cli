@@ -2,7 +2,7 @@ use flygraph_core::{Change, ClaimRow, EdgeRow, NodeRow, Recorded};
 
 use crate::args::HelpTopic;
 
-pub const VERSION_TEXT: &str = "flygraph 0.1.0";
+pub const VERSION_TEXT: &str = "flygraph 0.1.1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputFormat {
@@ -152,7 +152,10 @@ fn global_flag_lines() -> Vec<String> {
         "--now <i64>",
         "--format text|json default json",
         "--help",
+        "-h",
         "--version",
+        "-V",
+        "help",
     ]
     .into_iter()
     .map(str::to_string)
@@ -270,9 +273,12 @@ fn leaf_flag_lines(space: &str, action: &str) -> Vec<String> {
             "--limit <nat> default 4294967295",
         ],
         ("edge", "list") => &["--from <node_id>", "--to <node_id>"],
-        ("claim", "acquire") | ("claim", "transfer") => {
-            &["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>"]
-        }
+        ("claim", "acquire") | ("claim", "transfer") => &[
+            "--ttl <i64>",
+            "--expires-at <i64>",
+            "--claim-id <uuid>",
+            "exactly one of --ttl <i64> or --expires-at <i64> is required",
+        ],
         ("event", "list") => &[
             "--after <nat> default 0",
             "--limit <nat> default 4294967295",

@@ -286,6 +286,12 @@ inductive Parsed where
 def isFlag (s : String) : Bool :=
   s.startsWith "--"
 
+def isHelpFlag (s : String) : Bool :=
+  s == "--help" || s == "-h"
+
+def isVersionFlag (s : String) : Bool :=
+  s == "--version" || s == "-V"
+
 def isHexChar (c : Char) : Bool :=
   ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
 
@@ -337,67 +343,126 @@ def setOnce {α : Type} (cur : Option α) (v : α) : Option (Option α) :=
   | none => some (some v)
   | some _ => none
 
+def splitEqGo : List Char → List Char → String × Option String
+  | [], acc => (String.ofList acc.reverse, none)
+  | c :: rest, acc =>
+    if c == '=' then (String.ofList acc.reverse, some (String.ofList rest))
+    else splitEqGo rest (c :: acc)
+
+def splitEqFlag (tok : String) : String × Option String :=
+  if !(tok.startsWith "--") then (tok, none)
+  else splitEqGo tok.toList []
+
+def isGlobalName (name : String) : Bool :=
+  name == "--db" || name == "--now" || name == "--format"
+
+def isKnownFlag (name : String) : Bool :=
+  isGlobalName name || name == "--value" || name == "--all-of" || name == "--none-of" ||
+    name == "--limit" || name == "--from" || name == "--to" || name == "--expires-at" ||
+    name == "--ttl" || name == "--claim-id" || name == "--after"
+
+def applyFlag (name value : String) (raw : RawFlags) : Option RawFlags :=
+  match name with
+  | "--db" =>
+    if value.isEmpty || isFlag value then none
+    else
+      match setOnce raw.db value with
+      | some db => some { raw with db := db }
+      | none => none
+  | "--now" =>
+    match parseI64 value, setOnce raw.now 0 with
+    | some t, some _ => some { raw with now := some t }
+    | _, _ => none
+  | "--format" =>
+    match parseFormat value, raw.format with
+    | some fmt, none => some { raw with format := some fmt }
+    | _, _ => none
+  | "--value" =>
+    match setOnce raw.value value with
+    | some v => some { raw with value := v }
+    | none => none
+  | "--all-of" =>
+    if isFlag value then none else some { raw with allOf := raw.allOf ++ [value] }
+  | "--none-of" =>
+    if isFlag value then none else some { raw with noneOf := raw.noneOf ++ [value] }
+  | "--limit" =>
+    match parseNatLimit value, raw.limit with
+    | some n, none => some { raw with limit := some n }
+    | _, _ => none
+  | "--from" =>
+    if isFlag value then none
+    else
+      match setOnce raw.fromNode value with
+      | some fromNode => some { raw with fromNode := fromNode }
+      | none => none
+  | "--to" =>
+    if isFlag value then none
+    else
+      match setOnce raw.toNode value with
+      | some toNode => some { raw with toNode := toNode }
+      | none => none
+  | "--expires-at" =>
+    match parseI64 value, raw.expiresAt with
+    | some t, none => some { raw with expiresAt := some t }
+    | _, _ => none
+  | "--ttl" =>
+    match parseI64 value, raw.ttl with
+    | some t, none => some { raw with ttl := some t }
+    | _, _ => none
+  | "--claim-id" =>
+    if !isUuid value then none
+    else
+      match setOnce raw.claimId (normalizeUuid value) with
+      | some claimId => some { raw with claimId := claimId }
+      | none => none
+  | "--after" =>
+    match parseEventId value, raw.after with
+    | some n, none => some { raw with after := some n }
+    | _, _ => none
+  | _ => none
+
+def nextFlag (flag : String) (rest : List String) : Option (String × String × List String) :=
+  let (name, eqv) := splitEqFlag flag
+  match eqv with
+  | some v => some (name, v, rest)
+  | none =>
+    match rest with
+    | v :: more => some (name, v, more)
+    | [] => none
+
 def parseFlagList : List String → RawFlags → Option RawFlags
   | [], raw => some raw
   | flag :: rest, raw =>
-    match flag, rest with
-    | "--db", v :: more =>
-      if v.isEmpty || isFlag v then none
-      else
-        match setOnce raw.db v with
-        | some db => parseFlagList more { raw with db := db }
-        | none => none
-    | "--now", v :: more =>
-      match parseI64 v, setOnce raw.now 0 with
-      | some t, some _ => parseFlagList more { raw with now := some t }
-      | _, _ => none
-    | "--format", v :: more =>
-      match parseFormat v, raw.format with
-      | some fmt, none => parseFlagList more { raw with format := some fmt }
-      | _, _ => none
-    | "--value", v :: more =>
-      match setOnce raw.value v with
-      | some value => parseFlagList more { raw with value := value }
+    let (name, eqv) := splitEqFlag flag
+    match eqv with
+    | some value =>
+      match applyFlag name value raw with
+      | some raw' => parseFlagList rest raw'
       | none => none
-    | "--all-of", v :: more =>
-      if isFlag v then none else parseFlagList more { raw with allOf := raw.allOf ++ [v] }
-    | "--none-of", v :: more =>
-      if isFlag v then none else parseFlagList more { raw with noneOf := raw.noneOf ++ [v] }
-    | "--limit", v :: more =>
-      match parseNatLimit v, raw.limit with
-      | some n, none => parseFlagList more { raw with limit := some n }
-      | _, _ => none
-    | "--from", v :: more =>
-      if isFlag v then none
-      else
-        match setOnce raw.fromNode v with
-        | some fromNode => parseFlagList more { raw with fromNode := fromNode }
+    | none =>
+      match rest with
+      | [] => none
+      | value :: more =>
+        match applyFlag name value raw with
+        | some raw' => parseFlagList more raw'
         | none => none
-    | "--to", v :: more =>
-      if isFlag v then none
-      else
-        match setOnce raw.toNode v with
-        | some toNode => parseFlagList more { raw with toNode := toNode }
-        | none => none
-    | "--expires-at", v :: more =>
-      match parseI64 v, raw.expiresAt with
-      | some t, none => parseFlagList more { raw with expiresAt := some t }
-      | _, _ => none
-    | "--ttl", v :: more =>
-      match parseI64 v, raw.ttl with
-      | some t, none => parseFlagList more { raw with ttl := some t }
-      | _, _ => none
-    | "--claim-id", v :: more =>
-      if !isUuid v then none
-      else
-        match setOnce raw.claimId (normalizeUuid v) with
-        | some claimId => parseFlagList more { raw with claimId := claimId }
-        | none => none
-    | "--after", v :: more =>
-      match parseEventId v, raw.after with
-      | some n, none => parseFlagList more { raw with after := some n }
-      | _, _ => none
-    | _, _ => none
+
+def takeGlobalTokens : List String → List String × List String
+  | [] => ([], [])
+  | flag :: rest =>
+    let (name, eqv) := splitEqFlag flag
+    if !isGlobalName name then ([], flag :: rest)
+    else
+      match eqv with
+      | some _ =>
+        let (gs, rem) := takeGlobalTokens rest
+        (flag :: gs, rem)
+      | none =>
+        match rest with
+        | v :: more =>
+          let (gs, rem) := takeGlobalTokens more
+          (flag :: v :: gs, rem)
+        | [] => ([flag], [])
 
 def utilityOf (raw : RawFlags) : UtilityFlags :=
   { db := raw.db, now := raw.now, format := raw.format.getD .json }
@@ -413,8 +478,8 @@ def expiryOf (raw : RawFlags) : Option ExpirySpec :=
   | none, some d => some (.ttl d)
   | _, _ => none
 
-def parseStore (action : String) (pos flags : List String) : Option CliCmd :=
-  match parseFlagList flags emptyRaw with
+def parseStore (action : String) (pos flags : List String) (raw0 : RawFlags) : Option CliCmd :=
+  match parseFlagList flags raw0 with
   | none => none
   | some raw =>
     if !noCommandFlags raw then none
@@ -425,8 +490,8 @@ def parseStore (action : String) (pos flags : List String) : Option CliCmd :=
       | "clock", [] => some (.storeClock u)
       | _, _ => none
 
-def parseVocab (action : String) (pos flags : List String) : Option CliCmd :=
-  match parseFlagList flags emptyRaw with
+def parseVocab (action : String) (pos flags : List String) (raw0 : RawFlags) : Option CliCmd :=
+  match parseFlagList flags raw0 with
   | none => none
   | some raw =>
     if !noCommandFlags raw then none
@@ -438,8 +503,8 @@ def parseVocab (action : String) (pos flags : List String) : Option CliCmd :=
       | "retire", [k] => some (.vocabRetire k u)
       | _, _ => none
 
-def parseNode (action : String) (pos flags : List String) : Option CliCmd :=
-  match parseFlagList flags emptyRaw with
+def parseNode (action : String) (pos flags : List String) (raw0 : RawFlags) : Option CliCmd :=
+  match parseFlagList flags raw0 with
   | none => none
   | some raw =>
     let u := utilityOf raw
@@ -468,8 +533,8 @@ def parseNode (action : String) (pos flags : List String) : Option CliCmd :=
       if noCommandFlags raw then some (.nodeHistory nid u) else none
     | _, _ => none
 
-def parseEdge (action : String) (pos flags : List String) : Option CliCmd :=
-  match parseFlagList flags emptyRaw with
+def parseEdge (action : String) (pos flags : List String) (raw0 : RawFlags) : Option CliCmd :=
+  match parseFlagList flags raw0 with
   | none => none
   | some raw =>
     let u := utilityOf raw
@@ -491,8 +556,8 @@ def parseEdge (action : String) (pos flags : List String) : Option CliCmd :=
       else none
     | _, _ => none
 
-def parseClaim (action : String) (pos flags : List String) : Option CliCmd :=
-  match parseFlagList flags emptyRaw with
+def parseClaim (action : String) (pos flags : List String) (raw0 : RawFlags) : Option CliCmd :=
+  match parseFlagList flags raw0 with
   | none => none
   | some raw =>
     let u := utilityOf raw
@@ -521,8 +586,8 @@ def parseClaim (action : String) (pos flags : List String) : Option CliCmd :=
       if noCommandFlags raw then some (.claimHistory nid u) else none
     | _, _ => none
 
-def parseEvent (action : String) (pos flags : List String) : Option CliCmd :=
-  match parseFlagList flags emptyRaw with
+def parseEvent (action : String) (pos flags : List String) (raw0 : RawFlags) : Option CliCmd :=
+  match parseFlagList flags raw0 with
   | none => none
   | some raw =>
     let u := utilityOf raw
@@ -534,18 +599,18 @@ def parseEvent (action : String) (pos flags : List String) : Option CliCmd :=
       else none
     | _, _ => none
 
-def parsedFor (space action : String) (pos flags : List String) : Option CliCmd :=
+def parsedFor (space action : String) (pos flags : List String) (raw0 : RawFlags) : Option CliCmd :=
   match space with
-  | "store" => parseStore action pos flags
-  | "vocab" => parseVocab action pos flags
-  | "node" => parseNode action pos flags
-  | "edge" => parseEdge action pos flags
-  | "claim" => parseClaim action pos flags
-  | "event" => parseEvent action pos flags
+  | "store" => parseStore action pos flags raw0
+  | "vocab" => parseVocab action pos flags raw0
+  | "node" => parseNode action pos flags raw0
+  | "edge" => parseEdge action pos flags raw0
+  | "claim" => parseClaim action pos flags raw0
+  | "event" => parseEvent action pos flags raw0
   | _ => none
 
-def parseCommand (space action : String) (rest : List String) : Option CliCmd :=
-  match parsedFor space action (takePositionals rest).1 (takePositionals rest).2 with
+def parseCommand (space action : String) (rest : List String) (raw0 : RawFlags) : Option CliCmd :=
+  match parsedFor space action (takePositionals rest).1 (takePositionals rest).2 raw0 with
   | some cmd =>
     if cmd.spaceName == space && cmd.actionName == action then some cmd else none
   | none => none
@@ -579,30 +644,408 @@ def isHelpLeaf (s a : String) : Bool :=
   | "event", "list" => true
   | _, _ => false
 
-def parseHelp : List String → Option HelpTopic
-  | "--help" :: [] => some .root
-  | "init" :: "--help" :: [] => some (.leaf "store" "init")
-  | space :: "--help" :: [] =>
+def helpTopicOf : List String → Option HelpTopic
+  | [] => some .root
+  | ["init"] => some (.leaf "store" "init")
+  | [space] =>
     if isHelpSpace space then some (.space space) else none
-  | space :: action :: "--help" :: [] =>
+  | [space, action] =>
     if isHelpLeaf space action then some (.leaf space action) else none
   | _ => none
 
-def parseArgs (argv : List String) : Except ExitCode Parsed :=
+def helpWalk : List String → Nat → List String → RawFlags → Option (Nat × List String × RawFlags)
+  | [], n, pos, raw => some (n, pos.reverse, raw)
+  | t :: rest, n, pos, raw =>
+    if isHelpFlag t then helpWalk rest (n + 1) pos raw
+    else if isVersionFlag t then none
+    else
+      let (name, eqv) := splitEqFlag t
+      if isGlobalName name then
+        match eqv with
+        | some v =>
+          match applyFlag name v raw with
+          | some raw' => helpWalk rest n pos raw'
+          | none => none
+        | none =>
+          match rest with
+          | v :: more =>
+            match applyFlag name v raw with
+            | some raw' => helpWalk more n pos raw'
+            | none => none
+          | [] => none
+      else if isFlag t then none
+      else helpWalk rest n (t :: pos) raw
+
+def dropHelpCommand (pos : List String) : List String :=
+  match pos with
+  | "help" :: rest => rest
+  | _ => pos
+
+def parseHelp (argv : List String) : Option HelpTopic :=
+  match helpWalk argv 0 [] emptyRaw with
+  | none => none
+  | some (n, pos, _) =>
+    if n > 1 then none
+    else if n == 1 then helpTopicOf pos
+    else
+      match pos with
+      | "help" :: rest => helpTopicOf rest
+      | _ => none
+
+def parseMain (argv : List String) : Option Parsed :=
+  let (lead, rest) := takeGlobalTokens argv
+  match parseFlagList lead emptyRaw with
+  | none => none
+  | some raw0 =>
+    match rest with
+    | "init" :: more =>
+      match parseStore "init" (takePositionals more).1 (takePositionals more).2 raw0 with
+      | some cmd => some (.command cmd)
+      | none => none
+    | space :: action :: more =>
+      match parseCommand space action more raw0 with
+      | some cmd => some (.command cmd)
+      | none => none
+    | _ => none
+
+def parseArgsOk (argv : List String) : Option Parsed :=
   match parseHelp argv with
-  | some topic => .ok (.help topic)
+  | some topic => some (.help topic)
   | none =>
-    match argv with
-    | "--version" :: [] => .ok .version
-    | "init" :: rest =>
-      match parseStore "init" (takePositionals rest).1 (takePositionals rest).2 with
-      | some cmd => .ok (.command cmd)
-      | none => .error .usageError
-    | space :: action :: rest =>
-      match parseCommand space action rest with
-      | some cmd => .ok (.command cmd)
-      | none => .error .usageError
-    | _ => .error .usageError
+    if argv == ["--version"] || argv == ["-V"] then some .version
+    else parseMain argv
+
+inductive UsageReason where
+  | missingCommand
+  | unknownCommand (name : String)
+  | unknownFlag (flag : String)
+  | duplicateFlag (flag : String)
+  | missingValue (flag : String)
+  | invalidValue (flag : String)
+  | flagNotAllowed (flag : String)
+  | missingExpiry
+  | exclusiveExpiry
+  | exclusiveFromTo
+  | missingArgument (name : String)
+  | unexpectedArgument (arg : String)
+  | invalidArgument (arg : String)
+  deriving DecidableEq, Repr
+
+def usageMessage : UsageReason → String
+  | .missingCommand => "missing command"
+  | .unknownCommand name => "unknown command: " ++ name
+  | .unknownFlag flag => "unknown flag: " ++ flag
+  | .duplicateFlag flag => "duplicate flag: " ++ flag
+  | .missingValue flag => "missing value for flag: " ++ flag
+  | .invalidValue flag => "invalid value for flag: " ++ flag
+  | .flagNotAllowed flag => "flag not allowed: " ++ flag
+  | .missingExpiry => "missing required flag: --ttl or --expires-at"
+  | .exclusiveExpiry => "conflicting flags: --ttl and --expires-at"
+  | .exclusiveFromTo => "conflicting flags: --from and --to"
+  | .missingArgument name => "missing argument: " ++ name
+  | .unexpectedArgument arg => "unexpected argument: " ++ arg
+  | .invalidArgument arg => "invalid argument: " ++ arg
+
+def countFlags (p : String → Bool) : List String → Nat
+  | [] => 0
+  | x :: xs => (if p x then 1 else 0) + countFlags p xs
+
+def firstMatch (p : String → Bool) : List String → Option String
+  | [] => none
+  | x :: xs => if p x then some x else firstMatch p xs
+
+def flagDup (name : String) (raw : RawFlags) : Bool :=
+  match name with
+  | "--db" => raw.db.isSome
+  | "--now" => raw.now.isSome
+  | "--format" => raw.format.isSome
+  | "--value" => raw.value.isSome
+  | "--limit" => raw.limit.isSome
+  | "--from" => raw.fromNode.isSome
+  | "--to" => raw.toNode.isSome
+  | "--expires-at" => raw.expiresAt.isSome
+  | "--ttl" => raw.ttl.isSome
+  | "--claim-id" => raw.claimId.isSome
+  | "--after" => raw.after.isSome
+  | _ => false
+
+def diagnoseFlagValue (name value : String) (raw : RawFlags) : Option UsageReason :=
+  if flagDup name raw then some (.duplicateFlag name)
+  else
+    match applyFlag name value raw with
+    | some _ => none
+    | none => some (.invalidValue name)
+
+def diagnoseFlags : List String → RawFlags → Except UsageReason RawFlags
+  | [], raw => .ok raw
+  | flag :: rest, raw =>
+    let (name, eqv) := splitEqFlag flag
+    if isHelpFlag flag || isVersionFlag flag || flag.startsWith "--help=" || flag.startsWith "--version=" then
+      .error (.flagNotAllowed (if flag.startsWith "--help" || flag == "-h" then "--help" else "--version"))
+    else if !isKnownFlag name then
+      .error (.unknownFlag name)
+    else
+      match eqv with
+      | some v =>
+        match diagnoseFlagValue name v raw with
+        | some r => .error r
+        | none =>
+          match applyFlag name v raw with
+          | some raw' => diagnoseFlags rest raw'
+          | none => .error (.invalidValue name)
+      | none =>
+        match rest with
+        | [] => .error (.missingValue name)
+        | v :: more =>
+          match diagnoseFlagValue name v raw with
+          | some r => .error r
+          | none =>
+            match applyFlag name v raw with
+            | some raw' => diagnoseFlags more raw'
+            | none => .error (.invalidValue name)
+
+def firstDisallowed (space action : String) (raw : RawFlags) : Option String :=
+  match space, action with
+  | "node", "record" =>
+    if !raw.allOf.isEmpty then some "--all-of"
+    else if !raw.noneOf.isEmpty then some "--none-of"
+    else if raw.limit.isSome then some "--limit"
+    else if raw.fromNode.isSome then some "--from"
+    else if raw.toNode.isSome then some "--to"
+    else if raw.expiresAt.isSome then some "--expires-at"
+    else if raw.ttl.isSome then some "--ttl"
+    else if raw.claimId.isSome then some "--claim-id"
+    else if raw.after.isSome then some "--after"
+    else none
+  | "node", "list" | "node", "unclaimed" =>
+    if raw.value.isSome then some "--value"
+    else if raw.fromNode.isSome then some "--from"
+    else if raw.toNode.isSome then some "--to"
+    else if raw.expiresAt.isSome then some "--expires-at"
+    else if raw.ttl.isSome then some "--ttl"
+    else if raw.claimId.isSome then some "--claim-id"
+    else if raw.after.isSome then some "--after"
+    else none
+  | "edge", "list" =>
+    if raw.value.isSome then some "--value"
+    else if !raw.allOf.isEmpty then some "--all-of"
+    else if !raw.noneOf.isEmpty then some "--none-of"
+    else if raw.limit.isSome then some "--limit"
+    else if raw.expiresAt.isSome then some "--expires-at"
+    else if raw.ttl.isSome then some "--ttl"
+    else if raw.claimId.isSome then some "--claim-id"
+    else if raw.after.isSome then some "--after"
+    else none
+  | "claim", "acquire" | "claim", "transfer" =>
+    if raw.value.isSome then some "--value"
+    else if !raw.allOf.isEmpty then some "--all-of"
+    else if !raw.noneOf.isEmpty then some "--none-of"
+    else if raw.limit.isSome then some "--limit"
+    else if raw.fromNode.isSome then some "--from"
+    else if raw.toNode.isSome then some "--to"
+    else if raw.after.isSome then some "--after"
+    else none
+  | "event", "list" =>
+    if raw.value.isSome then some "--value"
+    else if !raw.allOf.isEmpty then some "--all-of"
+    else if !raw.noneOf.isEmpty then some "--none-of"
+    else if raw.fromNode.isSome then some "--from"
+    else if raw.toNode.isSome then some "--to"
+    else if raw.expiresAt.isSome then some "--expires-at"
+    else if raw.ttl.isSome then some "--ttl"
+    else if raw.claimId.isSome then some "--claim-id"
+    else none
+  | _, _ =>
+    if raw.value.isSome then some "--value"
+    else if !raw.allOf.isEmpty then some "--all-of"
+    else if !raw.noneOf.isEmpty then some "--none-of"
+    else if raw.limit.isSome then some "--limit"
+    else if raw.fromNode.isSome then some "--from"
+    else if raw.toNode.isSome then some "--to"
+    else if raw.expiresAt.isSome then some "--expires-at"
+    else if raw.ttl.isSome then some "--ttl"
+    else if raw.claimId.isSome then some "--claim-id"
+    else if raw.after.isSome then some "--after"
+    else none
+
+def expectedPositionals : String → String → List String
+  | "store", "init" => []
+  | "store", "clock" => []
+  | "vocab", "list" => []
+  | "vocab", "add" => ["kind"]
+  | "vocab", "retire" => ["kind"]
+  | "node", "record" => ["node_id", "kind"]
+  | "node", "retire" => ["node_id"]
+  | "node", "get" => ["node_id"]
+  | "node", "list" => []
+  | "node", "unclaimed" => []
+  | "node", "history" => ["node_id"]
+  | "edge", "record" => ["edge_id", "src_node_id", "dst_node_id", "kind"]
+  | "edge", "retire" => ["edge_id", "src_node_id", "dst_node_id"]
+  | "edge", "get" => ["edge_id"]
+  | "edge", "list" => []
+  | "claim", "acquire" => ["node_id", "holder"]
+  | "claim", "retire" => ["claim_id"]
+  | "claim", "transfer" => ["claim_id", "holder"]
+  | "claim", "list" => []
+  | "claim", "get" => ["node_id"]
+  | "claim", "history" => ["node_id"]
+  | "event", "list" => []
+  | _, _ => []
+
+def diagnosePositionals (space action : String) (pos : List String) : UsageReason :=
+  let need := expectedPositionals space action
+  if pos.length < need.length then
+    .missingArgument (need.getD pos.length "argument")
+  else if pos.length > need.length then
+    .unexpectedArgument (pos.getD need.length "")
+  else if (space == "claim" && action == "retire") || (space == "claim" && action == "transfer") then
+    match pos with
+    | cid :: _ => if isUuid cid then .invalidArgument cid else .invalidArgument cid
+    | [] => .missingArgument "claim_id"
+  else .invalidArgument (pos.getD 0 "")
+
+def diagnoseConstraints (space action : String) (raw : RawFlags) : Option UsageReason :=
+  if space == "edge" && action == "list" && raw.fromNode.isSome && raw.toNode.isSome then
+    some .exclusiveFromTo
+  else if (space == "claim" && action == "acquire") || (space == "claim" && action == "transfer") then
+    match raw.expiresAt, raw.ttl with
+    | some _, some _ => some .exclusiveExpiry
+    | none, none => some .missingExpiry
+    | _, _ => none
+  else none
+
+def diagnoseLeaf (space action : String) (rest : List String) (raw0 : RawFlags) : UsageReason :=
+  let (pos, flags) := takePositionals rest
+  match diagnoseFlags flags raw0 with
+  | .error r => r
+  | .ok raw =>
+    match firstDisallowed space action raw with
+    | some flag => .flagNotAllowed flag
+    | none =>
+      match diagnoseConstraints space action raw with
+      | some r => r
+      | none => diagnosePositionals space action pos
+
+def diagnoseShape (rest : List String) (raw0 : RawFlags) : UsageReason :=
+  match rest with
+  | [] => .missingCommand
+  | tok :: more =>
+    if tok == "init" then diagnoseLeaf "store" "init" more raw0
+    else if isFlag tok then
+      match diagnoseFlags rest raw0 with
+      | .error r => r
+      | .ok _ => .missingCommand
+    else if !isHelpSpace tok then .unknownCommand tok
+    else
+      match more with
+      | [] => .missingArgument "action"
+      | action :: more2 =>
+        if isFlag action then
+          match diagnoseFlags more raw0 with
+          | .error r => r
+          | .ok _ => .missingArgument "action"
+        else if !isHelpLeaf tok action then .unknownCommand action
+        else diagnoseLeaf tok action more2 raw0
+
+def diagnoseHelpPos (pos : List String) : UsageReason :=
+  match pos with
+  | [] => .missingCommand
+  | ["init"] => .missingCommand
+  | [space] =>
+    if isHelpSpace space then .missingCommand else .unknownCommand space
+  | [space, action] =>
+    if isHelpLeaf space action then .missingCommand
+    else if isHelpSpace space then .unknownCommand action
+    else .unknownCommand space
+  | extra :: _ => .unexpectedArgument extra
+
+def diagnoseHelpWalk : List String → RawFlags → Except UsageReason (List String)
+  | [], _ => .ok []
+  | t :: rest, raw =>
+    if isHelpFlag t then diagnoseHelpWalk rest raw
+    else if isVersionFlag t then .error (.flagNotAllowed t)
+    else if t.startsWith "--help=" then .error (.unknownFlag "--help")
+    else if t.startsWith "--version=" then .error (.unknownFlag "--version")
+    else
+      let (name, eqv) := splitEqFlag t
+      if isGlobalName name then
+        match eqv with
+        | some v =>
+          match diagnoseFlagValue name v raw with
+          | some r => .error r
+          | none =>
+            match applyFlag name v raw with
+            | some raw' => diagnoseHelpWalk rest raw'
+            | none => .error (.invalidValue name)
+        | none =>
+          match rest with
+          | [] => .error (.missingValue name)
+          | v :: more =>
+            match diagnoseFlagValue name v raw with
+            | some r => .error r
+            | none =>
+              match applyFlag name v raw with
+              | some raw' => diagnoseHelpWalk more raw'
+              | none => .error (.invalidValue name)
+      else if isFlag t then
+        if isKnownFlag name then .error (.flagNotAllowed name)
+        else .error (.unknownFlag name)
+      else
+        match diagnoseHelpWalk rest raw with
+        | .error r => .error r
+        | .ok pos => .ok (t :: pos)
+
+def diagnoseHelp (argv : List String) : UsageReason :=
+  let hc := countFlags isHelpFlag argv
+  if hc > 1 then .duplicateFlag "--help"
+  else
+    match firstMatch isVersionFlag argv with
+    | some v => .flagNotAllowed v
+    | none =>
+      match diagnoseHelpWalk argv emptyRaw with
+      | .error r => r
+      | .ok pos =>
+        let topicPos := if hc == 0 then dropHelpCommand pos else pos
+        diagnoseHelpPos topicPos
+
+def diagnoseVersion (argv : List String) : UsageReason :=
+  match argv with
+  | [] => .missingCommand
+  | tok :: rest =>
+    if isVersionFlag tok then
+      match rest with
+      | extra :: _ =>
+        if isHelpFlag extra then .flagNotAllowed extra
+        else if isFlag extra then
+          let (name, _) := splitEqFlag extra
+          if isKnownFlag name then .flagNotAllowed name else .unknownFlag name
+        else .unexpectedArgument extra
+      | [] => .missingCommand
+    else .unexpectedArgument tok
+
+def helpRequested (argv : List String) : Bool :=
+  countFlags isHelpFlag argv > 0 ||
+    match (takeGlobalTokens argv).2 with
+    | "help" :: _ => true
+    | _ => false
+
+def diagnoseUsage (argv : List String) : UsageReason :=
+  if helpRequested argv then diagnoseHelp argv
+  else if countFlags isVersionFlag argv > 0 ||
+      (match firstMatch (fun t => t.startsWith "--version=") argv with | some _ => true | none => false) then
+    diagnoseVersion argv
+  else
+    let (lead, rest) := takeGlobalTokens argv
+    match diagnoseFlags lead emptyRaw with
+    | .error r => r
+    | .ok raw0 => diagnoseShape rest raw0
+
+def parseArgs (argv : List String) : Except UsageReason Parsed :=
+  match parseArgsOk argv with
+  | some p => .ok p
+  | none => .error (diagnoseUsage argv)
+
 
 def resolveTarget (env : CliEnv) (u : UtilityFlags) : String :=
   match u.db with
@@ -720,7 +1163,10 @@ def globalFlagLines : List String :=
   , "--now <i64>"
   , "--format text|json default json"
   , "--help"
-  , "--version" ]
+  , "-h"
+  , "--version"
+  , "-V"
+  , "help" ]
 
 def rootHelpLines : List String :=
   [ "flygraph"
@@ -795,8 +1241,12 @@ def leafFlagLines : String → String → List String
   | "node", "unclaimed" =>
     ["--all-of <kind>", "--none-of <kind>", "--limit <nat> default 4294967295"]
   | "edge", "list" => ["--from <node_id>", "--to <node_id>"]
-  | "claim", "acquire" => ["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>"]
-  | "claim", "transfer" => ["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>"]
+  | "claim", "acquire" =>
+    ["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>",
+      "exactly one of --ttl <i64> or --expires-at <i64> is required"]
+  | "claim", "transfer" =>
+    ["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>",
+      "exactly one of --ttl <i64> or --expires-at <i64> is required"]
   | "event", "list" =>
     ["--after <nat> default 0", "--limit <nat> default 4294967295"]
   | _, _ => []
@@ -808,7 +1258,7 @@ def helpText : HelpTopic → String
     joinLines ([leafUsageLine s a] ++ leafFlagLines s a ++ globalFlagLines ++ exitHelpLines)
 
 def versionText : String :=
-  "flygraph 0.1.0"
+  "flygraph 0.1.1"
 
 def renderWriteOk (fmt : OutputFormat) (eid : EventId) : String :=
   match fmt with
@@ -821,11 +1271,33 @@ def renderClaimWriteOk (fmt : OutputFormat) (eid : EventId) (claimId : ClaimId) 
   | .json =>
     "{\"event_id\":" ++ toString eid ++ ",\"claim_id\":" ++ jsonEscape claimId ++ "}"
 
-def requestedFormatGo (fmt : OutputFormat) : List String → OutputFormat
-  | [] => fmt
-  | "--format" :: "text" :: rest => requestedFormatGo .text rest
-  | "--format" :: "json" :: rest => requestedFormatGo .json rest
-  | _ :: rest => requestedFormatGo fmt rest
+def flagTakesValue (name : String) : Bool :=
+  isKnownFlag name
+
+def requestedFormatFuel : Nat → OutputFormat → List String → OutputFormat
+  | 0, fmt, _ => fmt
+  | _ + 1, fmt, [] => fmt
+  | n + 1, fmt, tok :: rest =>
+    let (name, eqv) := splitEqFlag tok
+    if name == "--format" then
+      match eqv with
+      | some "text" => requestedFormatFuel n .text rest
+      | some "json" => requestedFormatFuel n .json rest
+      | some _ => requestedFormatFuel n fmt rest
+      | none =>
+        match rest with
+        | "text" :: more => requestedFormatFuel n .text more
+        | "json" :: more => requestedFormatFuel n .json more
+        | _ => requestedFormatFuel n fmt rest
+    else if eqv.isSome then requestedFormatFuel n fmt rest
+    else if flagTakesValue name then
+      match rest with
+      | _ :: more => requestedFormatFuel n fmt more
+      | [] => fmt
+    else requestedFormatFuel n fmt rest
+
+def requestedFormatGo (fmt : OutputFormat) (argv : List String) : OutputFormat :=
+  requestedFormatFuel argv.length fmt argv
 
 def requestedFormat (argv : List String) : OutputFormat :=
   requestedFormatGo .json argv
@@ -991,8 +1463,8 @@ def runCommand (st : CliState) (env : CliEnv) (cmd : CliCmd) : CliState × CliOu
 
 def stepCli (st : CliState) (env : CliEnv) : CliState × CliOutput :=
   match parseArgs env.argv with
-  | .error _ =>
-    (st, errOut (requestedFormat env.argv) .usageError "USAGE: invalid arguments")
+  | .error r =>
+    (st, errOut (requestedFormat env.argv) .usageError ("USAGE: " ++ usageMessage r))
   | .ok (.help topic) => (st, okOut (helpText topic))
   | .ok .version => (st, okOut versionText)
   | .ok (.command cmd) => runCommand st env cmd
@@ -1095,11 +1567,11 @@ theorem slotAppendOnly_refl (slot : StoreSlot) : slotAppendOnly slot slot := by
   | valid s =>
     exact isAppendOnly_refl s
 
-theorem parseCommand_names (space action : String) (rest : List String) (cmd : CliCmd)
-    (h : parseCommand space action rest = some cmd) :
+theorem parseCommand_names (space action : String) (rest : List String) (raw0 : RawFlags)
+    (cmd : CliCmd) (h : parseCommand space action rest raw0 = some cmd) :
     cmd.spaceName = space ∧ cmd.actionName = action := by
   unfold parseCommand at h
-  cases hp : parsedFor space action (takePositionals rest).1 (takePositionals rest).2 with
+  cases hp : parsedFor space action (takePositionals rest).1 (takePositionals rest).2 raw0 with
   | none =>
     rw [hp] at h
     cases h
@@ -1109,150 +1581,186 @@ theorem parseCommand_names (space action : String) (rest : List String) (cmd : C
     rcases h with ⟨⟨hs, ha⟩, rfl⟩
     exact ⟨hs, ha⟩
 
+theorem parseMain_command_only (argv : List String) (p : Parsed)
+    (h : parseMain argv = some p) : ∃ cmd, p = .command cmd := by
+  unfold parseMain at h
+  cases hf : parseFlagList (takeGlobalTokens argv).1 emptyRaw with
+  | none =>
+    simp [hf] at h
+  | some raw0 =>
+    simp [hf] at h
+    cases hr : (takeGlobalTokens argv).2 with
+    | nil =>
+      simp [hr] at h
+    | cons tok rest =>
+      cases rest with
+      | nil =>
+        simp [hr] at h
+        by_cases hi : tok = "init"
+        · subst hi
+          cases hs : parseStore "init" (takePositionals []).1 (takePositionals []).2 raw0 with
+          | none =>
+            simp [hs] at h
+          | some cmd =>
+            simp [hs] at h
+            cases h
+            exact ⟨cmd, rfl⟩
+        · simp [hi] at h
+      | cons action more =>
+        simp [hr] at h
+        by_cases hi : tok = "init"
+        · subst hi
+          cases hs : parseStore "init" (takePositionals (action :: more)).1
+              (takePositionals (action :: more)).2 raw0 with
+          | none =>
+            simp [hs] at h
+          | some cmd =>
+            simp [hs] at h
+            cases h
+            exact ⟨cmd, rfl⟩
+        · cases hc : parseCommand tok action more raw0 with
+          | none =>
+            simp [hc] at h
+          | some cmd =>
+            simp [hc] at h
+            cases h
+            exact ⟨cmd, rfl⟩
+
+theorem parseMain_not_help (argv : List String) (topic : HelpTopic) :
+    parseMain argv ≠ some (.help topic) := by
+  intro h
+  rcases parseMain_command_only argv (.help topic) h with ⟨cmd, hp⟩
+  cases hp
+
+theorem parseArgsOk_help_root (argv : List String)
+    (h : parseArgsOk argv = some (.help .root)) : parseHelp argv = some .root := by
+  unfold parseArgsOk at h
+  cases hh : parseHelp argv with
+  | some topic =>
+    simp [hh] at h
+    cases topic with
+    | root =>
+      rfl
+    | space s =>
+      cases h
+    | leaf s a =>
+      cases h
+  | none =>
+    simp [hh] at h
+    by_cases hv : argv = ["--version"] ∨ argv = ["-V"]
+    · simp [hv] at h
+    · simp [hv] at h
+      exact (parseMain_not_help argv .root h).elim
+
 theorem parseArgs_help (argv : List String) :
-    parseArgs argv = .ok (.help .root) ↔ argv = ["--help"] := by
+    parseArgs argv = .ok (.help .root) ↔ parseHelp argv = some .root := by
   constructor
   · intro h
-    unfold parseArgs at h
-    cases hh : parseHelp argv with
-    | none =>
-      simp [hh] at h
-      split at h <;> try cases h
-      · split at h <;> cases h
-      · split at h <;> cases h
-    | some topic =>
-      simp [hh] at h
-      cases topic with
-      | root =>
-        unfold parseHelp at hh
-        split at hh
-        · rfl
-        · cases hh
-        · split at hh <;> cases hh
-        · split at hh <;> cases hh
-        · cases hh
-      | space s =>
+    have hok : parseArgsOk argv = some (.help .root) := by
+      unfold parseArgs at h
+      cases hp : parseArgsOk argv with
+      | none =>
+        simp [hp] at h
+      | some p =>
+        simp [hp] at h
         cases h
-      | leaf s a =>
-        cases h
+        rfl
+    exact parseArgsOk_help_root argv hok
   · intro h
-    subst h
-    rfl
+    simp [parseArgs, parseArgsOk, h]
 
 theorem parseArgs_version (argv : List String) :
-    parseArgs argv = .ok .version ↔ argv = ["--version"] := by
+    parseArgs argv = .ok .version ↔
+      parseHelp argv = none ∧ (argv = ["--version"] ∨ argv = ["-V"]) := by
   constructor
   · intro h
-    unfold parseArgs at h
+    have hok : parseArgsOk argv = some .version := by
+      unfold parseArgs at h
+      cases hp : parseArgsOk argv with
+      | none =>
+        simp [hp] at h
+      | some p =>
+        simp [hp] at h
+        cases h
+        rfl
+    unfold parseArgsOk at hok
     cases hh : parseHelp argv with
     | some topic =>
-      simp [hh] at h
+      rw [hh] at hok
+      cases hok
     | none =>
-      simp [hh] at h
-      split at h
-      · rfl
-      · split at h <;> cases h
-      · split at h <;> cases h
-      · cases h
+      rw [hh] at hok
+      by_cases hv : argv = ["--version"] ∨ argv = ["-V"]
+      · exact ⟨rfl, hv⟩
+      · simp [hv] at hok
+        cases hp : parseMain argv with
+        | none =>
+          simp [hp] at hok
+        | some p =>
+          simp [hp] at hok
+          cases p with
+          | help topic =>
+            cases hok
+          | version =>
+            cases hok
+            rcases parseMain_command_only argv .version hp with ⟨cmd, hc⟩
+            cases hc
+          | command cmd =>
+            cases hok
   · intro h
-    subst h
-    rfl
+    rcases h with ⟨hh, hv⟩
+    simp [parseArgs, parseArgsOk, hh, hv]
 
 theorem parse_requires_space_then_action (argv : List String) (p : Parsed)
     (h : parseArgs argv = .ok p) :
     match p with
     | .help topic => parseHelp argv = some topic
-    | .version => argv = ["--version"]
+    | .version => parseHelp argv = none ∧ (argv = ["--version"] ∨ argv = ["-V"])
     | .command cmd =>
-      (∃ rest, argv = cmd.spaceName :: cmd.actionName :: rest) ∨
-        (∃ u rest, cmd = .storeInit u ∧ argv = "init" :: rest) := by
+      parseHelp argv = none ∧ argv ≠ ["--version"] ∧ argv ≠ ["-V"] ∧
+        parseMain argv = some (.command cmd) := by
+  have hok : parseArgsOk argv = some p := by
+    unfold parseArgs at h
+    cases hp : parseArgsOk argv with
+    | none =>
+      simp [hp] at h
+    | some p' =>
+      simp [hp] at h
+      cases h
+      rfl
   cases p with
   | help topic =>
     dsimp
-    unfold parseArgs at h
+    unfold parseArgsOk at hok
     cases hh : parseHelp argv with
-    | none =>
-      simp [hh] at h
-      split at h <;> try cases h
-      · split at h <;> cases h
-      · split at h <;> cases h
     | some topic' =>
-      simp [hh] at h
-      cases h
-      simp
+      simp [hh] at hok
+      cases hok
+      rfl
+    | none =>
+      simp [hh] at hok
+      by_cases hv : argv = ["--version"] ∨ argv = ["-V"]
+      · simp [hv] at hok
+      · simp [hv] at hok
+        exact (parseMain_not_help argv topic hok).elim
   | version =>
     exact (parseArgs_version argv).mp h
   | command cmd =>
+    dsimp
+    unfold parseArgsOk at hok
     cases hh : parseHelp argv with
     | some topic =>
-      unfold parseArgs at h
-      simp [hh] at h
+      simp [hh] at hok
     | none =>
-      cases argv with
-      | nil =>
-        simp [parseArgs, parseHelp] at h
-      | cons space tail =>
-        by_cases hi : space = "init"
-        · subst hi
-          have hparse :
-              parseArgs ("init" :: tail) =
-                match parseHelp ("init" :: tail) with
-                | some topic => .ok (.help topic)
-                | none =>
-                  match parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
-                  | some cmd => .ok (.command cmd)
-                  | none => .error .usageError := by
-            simp [parseArgs]
-          rw [hparse, hh] at h
-          cases hp : parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
-          | none =>
-            simp [hp] at h
-          | some cmd' =>
-            simp [hp] at h
-            cases h
-            have hinit : ∃ u, cmd = .storeInit u := by
-              unfold parseStore at hp
-              cases hf : parseFlagList (takePositionals tail).2 emptyRaw with
-              | none =>
-                simp [hf] at hp
-              | some raw =>
-                simp [hf] at hp
-                by_cases hn : noCommandFlags raw = true
-                · simp [hn] at hp
-                  cases hpos : (takePositionals tail).1 with
-                  | nil =>
-                    simp [hpos] at hp
-                    exact ⟨utilityOf raw, hp.symm⟩
-                  | cons _ _ =>
-                    simp [hpos] at hp
-                · simp [hn] at hp
-            rcases hinit with ⟨u, hu⟩
-            exact Or.inr ⟨u, tail, hu, rfl⟩
-        · cases tail with
-          | nil =>
-            by_cases hv : space = "--version"
-            · subst hv
-              simp [parseArgs, hh] at h
-            · simp [parseArgs, hh, hi, hv] at h
-          | cons action rest =>
-            have hparse :
-                parseArgs (space :: action :: rest) =
-                  match parseHelp (space :: action :: rest) with
-                  | some topic => .ok (.help topic)
-                  | none =>
-                    match parseCommand space action rest with
-                    | some cmd => .ok (.command cmd)
-                    | none => .error .usageError := by
-              simp [parseArgs]
-            rw [hparse, hh] at h
-            cases hc : parseCommand space action rest with
-            | none =>
-              simp [hc] at h
-            | some cmd' =>
-              simp [hc] at h
-              cases h
-              have hs := parseCommand_names space action rest cmd hc
-              exact Or.inl ⟨rest, by simp [hs.1, hs.2]⟩
+      simp [hh] at hok
+      by_cases hv : argv = ["--version"] ∨ argv = ["-V"]
+      · simp [hv] at hok
+      · simp [hv] at hok
+        refine ⟨rfl, ?_, ?_, hok⟩
+        · intro heq
+          exact hv (Or.inl heq)
+        · intro heq
+          exact hv (Or.inr heq)
 
 theorem okOut_contract (s : String) : StreamOk (okOut s) := by
   simp [StreamOk, okOut, terminate]
@@ -3450,56 +3958,91 @@ theorem cli_exit_stream_contract (st : CliState) (env : CliEnv) :
     | command cmd =>
       exact runCommand_stream st env cmd
 
-theorem parse_error_is_usage (st : CliState) (env : CliEnv)
-    (h : parseArgs env.argv = .error .usageError) :
+theorem parse_error_is_usage (st : CliState) (env : CliEnv) (r : UsageReason)
+    (h : parseArgs env.argv = .error r) :
     (stepCli st env).2.exitCode = .usageError ∧ (stepCli st env).1 = st := by
   simp [stepCli, h, errOut]
 
+theorem usageMessage_nonempty (r : UsageReason) : usageMessage r ≠ "" := by
+  cases r <;> simp [usageMessage]
+
+theorem parse_error_stream_contract (st : CliState) (env : CliEnv) (r : UsageReason)
+    (h : parseArgs env.argv = .error r) :
+    (stepCli st env).2.exitCode = .usageError ∧
+      (stepCli st env).2.stdout = none ∧
+      (stepCli st env).2.stderr =
+        some (terminate (renderError (requestedFormat env.argv) .usageError
+          ("USAGE: " ++ usageMessage r))) := by
+  simp [stepCli, h, errOut]
+
+theorem helpWalk_flag_head_none (flag : String) (xs : List String)
+    (hflag : isFlag flag = true) (hhelp : isHelpFlag flag = false)
+    (hver : isVersionFlag flag = false)
+    (hglob : isGlobalName (splitEqFlag flag).1 = false) :
+    helpWalk (flag :: xs) 0 [] emptyRaw = none := by
+  unfold helpWalk
+  simp [hhelp, hver, hglob, hflag]
+
 theorem parseHelp_leading_flag (flag : String) (xs : List String)
-    (hflag : isFlag flag = true) (hhelp : flag :: xs ≠ ["--help"]) :
+    (hflag : isFlag flag = true) (hhelp : isHelpFlag flag = false)
+    (hver : isVersionFlag flag = false)
+    (hglob : isGlobalName (splitEqFlag flag).1 = false) :
     parseHelp (flag :: xs) = none := by
+  have hw := helpWalk_flag_head_none flag xs hflag hhelp hver hglob
+  simp [parseHelp, hw]
+
+theorem flag_ne_init (flag : String) (hflag : isFlag flag = true) : flag ≠ "init" := by
+  intro h
+  subst h
+  simp [isFlag] at hflag
+
+theorem flag_not_help_space (flag : String) (hflag : isFlag flag = true) :
+    isHelpSpace flag = false := by
+  unfold isHelpSpace
+  simp
+  refine ⟨⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩, ?_⟩
+  all_goals
+    intro h
+    subst h
+    simp [isFlag] at hflag
+
+theorem parsedFor_flag_none (flag action : String) (pos flags : List String) (raw0 : RawFlags)
+    (hflag : isFlag flag = true) :
+    parsedFor flag action pos flags raw0 = none := by
+  have hs := flag_not_help_space flag hflag
+  simp [isHelpSpace] at hs
+  rcases hs with ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩
+  unfold parsedFor
+  split <;> rename_i heq <;> simp_all
+
+theorem parseMain_leading_nonglobal (flag : String) (xs : List String)
+    (hflag : isFlag flag = true)
+    (hglob : isGlobalName (splitEqFlag flag).1 = false) :
+    parseMain (flag :: xs) = none := by
+  have hlead : takeGlobalTokens (flag :: xs) = ([], flag :: xs) := by
+    unfold takeGlobalTokens
+    simp [hglob]
+  have hi := flag_ne_init flag hflag
+  unfold parseMain
+  simp [hlead, parseFlagList]
   cases xs with
   | nil =>
-    by_cases hh : flag = "--help"
-    · exact (hhelp (by simp [hh])).elim
-    · simp [parseHelp]
+    simp [hi]
   | cons a rest =>
     cases rest with
     | nil =>
-      by_cases ha : a = "--help"
-      · subst ha
-        have hinit : flag ≠ "init" := by
-          intro h
-          subst h
-          simp [isFlag] at hflag
-        have hspace : isHelpSpace flag = false := by
-          unfold isHelpSpace
-          simp
-          refine ⟨⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩, ?_⟩
-          all_goals
-            intro h
-            subst h
-            simp [isFlag] at hflag
-        simp [parseHelp, hspace]
-      · simp [parseHelp, ha]
-    | cons b rest2 =>
-      cases rest2 with
-      | nil =>
-        by_cases hb : b = "--help"
-        · subst hb
-          have hleaf : isHelpLeaf flag a = false := by
-            unfold isHelpLeaf
-            split <;> first
-              | rfl
-              | (rename_i heq; cases heq; simp [isFlag] at hflag)
-          simp [parseHelp, hleaf]
-        · simp [parseHelp, hb]
-      | cons _ _ =>
-        simp [parseHelp]
+      have hp := parsedFor_flag_none flag a (takePositionals []).1
+        (takePositionals []).2 emptyRaw hflag
+      simp [parseCommand, hp]
+    | cons b more =>
+      have hp := parsedFor_flag_none flag a (takePositionals (b :: more)).1
+        (takePositionals (b :: more)).2 emptyRaw hflag
+      simp [parseCommand, hp]
 
 theorem leading_flag_usage (st : CliState) (env : CliEnv) (flag : String)
     (hflag : isFlag flag = true) (hne : env.argv.head? = some flag)
-    (hhelp : env.argv ≠ ["--help"]) (hversion : env.argv ≠ ["--version"]) :
+    (hhelp : isHelpFlag flag = false) (hver : isVersionFlag flag = false)
+    (hglob : isGlobalName (splitEqFlag flag).1 = false) :
     (stepCli st env).2.exitCode = .usageError := by
   cases hargv : env.argv with
   | nil =>
@@ -3509,65 +4052,59 @@ theorem leading_flag_usage (st : CliState) (env : CliEnv) (flag : String)
       simpa [hargv] using hne
     subst hx
     have hph : parseHelp (x :: xs) = none :=
-      parseHelp_leading_flag x xs hflag (by simpa [hargv] using hhelp)
-    cases xs with
-    | nil =>
-      by_cases hv : x = "--version"
-      · exact (hversion (by simp [hargv, hv])).elim
-      · have hi : x ≠ "init" := by
-          intro hx
-          subst hx
-          simp [isFlag] at hflag
-        simp [stepCli, parseArgs, hph, hargv, hv, hi, errOut]
-    | cons action rest =>
-      have hi : x ≠ "init" := by
-        intro hx
+      parseHelp_leading_flag x xs hflag hhelp hver hglob
+    have hv : ¬(x :: xs = ["--version"] ∨ x :: xs = ["-V"]) := by
+      intro h
+      cases h with
+      | inl h =>
+        cases h
+        simp [isVersionFlag] at hver
+      | inr h =>
+        cases h
+        simp [isFlag] at hflag
+    have hmain : parseMain (x :: xs) = none :=
+      parseMain_leading_nonglobal x xs hflag hglob
+    have hnone : parseArgsOk (x :: xs) = none := by
+      unfold parseArgsOk
+      simp [hph, hmain]
+      constructor
+      · intro hx
+        subst hx
+        simp [isVersionFlag] at hver
+      · intro hx
         subst hx
         simp [isFlag] at hflag
-      have hparse : parseArgs (x :: action :: rest) = .error .usageError := by
-        have hred :
-            parseArgs (x :: action :: rest) =
-              match parseHelp (x :: action :: rest) with
-              | some topic => .ok (.help topic)
-              | none =>
-                match parseCommand x action rest with
-                | some cmd => .ok (.command cmd)
-                | none => .error .usageError := by
-          simp [parseArgs]
-        rw [hred, hph]
-        cases hc : parseCommand x action rest with
-        | none =>
-          rfl
-        | some cmd =>
-          have hs := parseCommand_names x action rest cmd hc
-          have hspace : cmd.spaceName = x := hs.1
-          have hnot : isFlag x = false := by
-            cases cmd <;> simp [CliCmd.spaceName] at hspace
-            all_goals
-              rw [← hspace]
-              simp [isFlag]
-          simp [hflag] at hnot
-      simp [stepCli, hargv, hparse, errOut]
+    have hparse : parseArgs (x :: xs) = .error (diagnoseUsage (x :: xs)) := by
+      simp [parseArgs, hnone]
+    simp [stepCli, hargv, hparse, errOut]
 
 theorem duplicate_db_usage (raw : RawFlags) (v1 v2 : String) (more : List String)
     (h : raw.db = some v1) :
     parseFlagList ("--db" :: v2 :: more) raw = none := by
-  simp [parseFlagList, h, setOnce]
+  have hs : splitEqFlag "--db" = ("--db", none) := by
+    simp [splitEqFlag, splitEqGo]
+  simp [parseFlagList, hs, applyFlag, h, setOnce]
 
 theorem unknown_flag_rejected (raw : RawFlags) :
     parseFlagList ["--nope"] raw = none := by
-  simp [parseFlagList]
+  have hs : splitEqFlag "--nope" = ("--nope", none) := by
+    simp [splitEqFlag, splitEqGo]
+  simp [parseFlagList, hs]
 
 theorem exclusive_from_to_rejected (a b : String)
     (ha : isFlag a = false) (hb : isFlag b = false) :
-    parseEdge "list" [] ["--from", a, "--to", b] = none := by
+    parseEdge "list" [] ["--from", a, "--to", b] emptyRaw = none := by
   unfold parseEdge
   have hflags : parseFlagList ["--from", a, "--to", b] emptyRaw =
       some { emptyRaw with fromNode := some a, toNode := some b } := by
+    have hf : splitEqFlag "--from" = ("--from", none) := by
+      simp [splitEqFlag, splitEqGo]
+    have ht : splitEqFlag "--to" = ("--to", none) := by
+      simp [splitEqFlag, splitEqGo]
     unfold parseFlagList
-    simp [ha, emptyRaw, setOnce]
+    simp [hf, applyFlag, ha, emptyRaw, setOnce]
     unfold parseFlagList
-    simp [hb, setOnce]
+    simp [ht, applyFlag, hb, setOnce]
     rfl
   simp [hflags]
 
@@ -3576,8 +4113,8 @@ theorem expiry_both_rejected (raw : RawFlags) (t : Timestamp) (d : Int)
     expiryOf raw = none := by
   simp [expiryOf, hex, httl]
 
-theorem parse_failure_usage (st : CliState) (env : CliEnv)
-    (h : parseArgs env.argv = .error .usageError) :
+theorem parse_failure_usage (st : CliState) (env : CliEnv) (r : UsageReason)
+    (h : parseArgs env.argv = .error r) :
     (stepCli st env).2.exitCode = .usageError := by
   simp [stepCli, h, errOut]
 
@@ -3586,20 +4123,41 @@ theorem invalid_positional_claim_retire (st : CliState) (env : CliEnv)
     (stepCli st env).2.exitCode = .usageError := by
   have hbad : isUuid "not-a-uuid" = false := by
     decide
-  have hparse : parseArgs env.argv = .error .usageError := by
-    simp [hargv, parseArgs, parseHelp, parseCommand, parsedFor, parseClaim, takePositionals, isFlag,
-      parseFlagList, emptyRaw, hbad]
-  exact parse_failure_usage st env hparse
+  have hnone : parseArgsOk env.argv = none := by
+    rw [hargv]
+    simp [parseArgsOk, parseHelp, helpWalk, isHelpFlag, isVersionFlag, parseMain, takeGlobalTokens,
+      splitEqFlag, isGlobalName, parseFlagList, parseCommand, parsedFor, parseClaim,
+      takePositionals, isFlag, emptyRaw, hbad]
+  have hparse : parseArgs env.argv = .error (diagnoseUsage env.argv) := by
+    simp [parseArgs, hnone]
+  exact parse_failure_usage st env _ hparse
 
 theorem invalid_positional_claim_transfer (st : CliState) (env : CliEnv)
     (hargv : env.argv = ["claim", "transfer", "not-a-uuid", "holder"]) :
     (stepCli st env).2.exitCode = .usageError := by
   have hbad : isUuid "not-a-uuid" = false := by
     decide
-  have hparse : parseArgs env.argv = .error .usageError := by
-    simp [hargv, parseArgs, parseHelp, parseCommand, parsedFor, parseClaim, takePositionals, isFlag,
-      parseFlagList, emptyRaw, hbad]
-  exact parse_failure_usage st env hparse
+  have hnone : parseArgsOk env.argv = none := by
+    rw [hargv]
+    simp [parseArgsOk, parseHelp, helpWalk, isHelpFlag, isVersionFlag, parseMain, takeGlobalTokens,
+      splitEqFlag, isGlobalName, parseFlagList, parseCommand, parsedFor, parseClaim,
+      takePositionals, isFlag, emptyRaw, hbad]
+  have hparse : parseArgs env.argv = .error (diagnoseUsage env.argv) := by
+    simp [parseArgs, hnone]
+  exact parse_failure_usage st env _ hparse
+
+theorem duplicate_global_flag_rejected :
+    parseArgsOk ["--db", "a", "store", "clock", "--db", "b"] = none := by
+  simp [parseArgsOk, parseHelp, helpWalk, isHelpFlag, isVersionFlag, parseMain, takeGlobalTokens,
+    splitEqFlag, splitEqGo, isGlobalName, parseFlagList, applyFlag, setOnce, emptyRaw, parseCommand,
+    parsedFor, parseStore, takePositionals, isFlag]
+
+theorem flag_equals_equiv :
+    parseArgsOk ["store", "clock", "--db=graph.db"] =
+      parseArgsOk ["store", "clock", "--db", "graph.db"] := by
+  simp [parseArgsOk, parseHelp, helpWalk, isHelpFlag, isVersionFlag, parseMain, takeGlobalTokens,
+    splitEqFlag, splitEqGo, isGlobalName, parseFlagList, applyFlag, setOnce, emptyRaw, parseCommand,
+    parsedFor, parseStore, takePositionals, isFlag, noCommandFlags, utilityOf]
 
 theorem stepCli_store_error_exit (e : StoreError) :
     (exitOfStoreError e).toNat = 3 ∨ (exitOfStoreError e).toNat = 4 ∨

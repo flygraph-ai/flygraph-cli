@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 
 const UUID: &str = "00000000-0000-0000-0000-000000000001";
-const HELP_TEXT: &str = "flygraph\ninit\nstore init\nstore clock\nvocab list\nvocab add <kind>\nvocab retire <kind>\nnode record <node_id> <kind>\nnode retire <node_id>\nnode get <node_id>\nnode list\nnode unclaimed\nnode history <node_id>\nedge record <edge_id> <src_node_id> <dst_node_id> <kind>\nedge retire <edge_id> <src_node_id> <dst_node_id>\nedge get <edge_id>\nedge list\nclaim acquire <node_id> <holder>\nclaim retire <claim_id>\nclaim transfer <claim_id> <holder>\nclaim list\nclaim get <node_id>\nclaim history <node_id>\nevent list\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n--version\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
-const VERSION_TEXT: &str = "flygraph 0.1.0";
+const HELP_TEXT: &str = "flygraph\ninit\nstore init\nstore clock\nvocab list\nvocab add <kind>\nvocab retire <kind>\nnode record <node_id> <kind>\nnode retire <node_id>\nnode get <node_id>\nnode list\nnode unclaimed\nnode history <node_id>\nedge record <edge_id> <src_node_id> <dst_node_id> <kind>\nedge retire <edge_id> <src_node_id> <dst_node_id>\nedge get <edge_id>\nedge list\nclaim acquire <node_id> <holder>\nclaim retire <claim_id>\nclaim transfer <claim_id> <holder>\nclaim list\nclaim get <node_id>\nclaim history <node_id>\nevent list\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
+const VERSION_TEXT: &str = "flygraph 0.1.1";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
@@ -497,9 +497,10 @@ proptest! {
     }
 }
 
-const STORE_INIT_HELP: &str = "store init\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n--version\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
+const STORE_INIT_HELP: &str = "store init\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
 const NODE_HELP: &str = "node\nrecord <node_id> <kind>\nretire <node_id>\nget <node_id>\nlist\nunclaimed\nhistory <node_id>\n";
-const NODE_RECORD_HELP: &str = "node record <node_id> <kind>\n--value <string>\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n--version\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
+const NODE_RECORD_HELP: &str = "node record <node_id> <kind>\n--value <string>\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
+const CLAIM_ACQUIRE_HELP: &str = "claim acquire <node_id> <holder>\n--ttl <i64>\n--expires-at <i64>\n--claim-id <uuid>\nexactly one of --ttl <i64> or --expires-at <i64> is required\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
 
 fn assert_root_help(dir: &Path) {
     let root = run_cli(dir, &["--help"], None, None, None);
@@ -535,13 +536,25 @@ fn assert_leaf_and_init_help(dir: &Path) {
     assert_eq!(init_help.exit_code, 0);
     assert_eq!(init_help.stdout, STORE_INIT_HELP);
     assert_eq!(init_help.stdout, store_init_help.stdout);
+    let acquire = run_cli(dir, &["claim", "acquire", "--help"], None, None, None);
+    let transfer = run_cli(dir, &["claim", "transfer", "--help"], None, None, None);
+    assert_eq!(acquire.exit_code, 0);
+    assert_eq!(acquire.stdout, CLAIM_ACQUIRE_HELP);
+    assert!(
+        transfer
+            .stdout
+            .contains("exactly one of --ttl <i64> or --expires-at <i64> is required")
+    );
 }
 
 fn assert_unknown_help(dir: &Path) {
     let unknown = run_cli(dir, &["nope", "--help"], None, None, None);
     assert_eq!(unknown.exit_code, 2);
     assert!(unknown.stdout.is_empty());
-    assert_eq!(unknown.stderr, json_error("USAGE", 2, "invalid arguments"));
+    assert_eq!(
+        unknown.stderr,
+        json_error("USAGE", 2, "unknown command: nope")
+    );
 }
 
 #[test]
@@ -633,10 +646,13 @@ fn assert_parse_errors(dir: &Path) {
     let parse = run_ok(dir, &["--bogus"]);
     assert_eq!(parse.exit_code, 2);
     assert!(parse.stdout.is_empty());
-    assert_eq!(parse.stderr, json_error("USAGE", 2, "invalid arguments"));
+    assert_eq!(
+        parse.stderr,
+        json_error("USAGE", 2, "unknown flag: --bogus")
+    );
     let parse_text = run_ok(dir, &["--bogus", "--format", "text"]);
     assert_eq!(parse_text.exit_code, 2);
-    assert_eq!(parse_text.stderr, "USAGE: invalid arguments\n");
+    assert_eq!(parse_text.stderr, "USAGE: unknown flag: --bogus\n");
 }
 
 fn assert_missing_errors(dir: &Path) {
@@ -681,7 +697,7 @@ fn nonempty_streams_end_with_newline_and_errors_keep_stdout_empty() {
     assert!(help.stdout.ends_with('\n'));
     assert!(help.stderr.is_empty());
     let version = run_ok(dir.path(), &["--version"]);
-    assert_eq!(version.stdout, "flygraph 0.1.0\n");
+    assert_eq!(version.stdout, "flygraph 0.1.1\n");
     let init = run_ok(dir.path(), &["init"]);
     assert!(init.stdout.ends_with('\n'));
     let err = run_ok(dir.path(), &["store", "clock", "--db", "missing.db"]);
@@ -690,4 +706,104 @@ fn nonempty_streams_end_with_newline_and_errors_keep_stdout_empty() {
     let listed = run_ok(dir.path(), &["node", "list"]);
     assert_eq!(listed.exit_code, 0);
     assert_eq!(listed.stdout, "[]\n");
+}
+
+#[test]
+fn usage_messages_name_the_flag_argument_or_constraint() {
+    let dir = TempDir::new();
+    let unknown = run_ok(dir.path(), &["--bogus"]);
+    assert_eq!(
+        unknown.stderr,
+        json_error("USAGE", 2, "unknown flag: --bogus")
+    );
+    let dup = run_ok(
+        dir.path(),
+        &["vocab", "list", "--db", "a.db", "--db", "b.db"],
+    );
+    assert_eq!(dup.stderr, json_error("USAGE", 2, "duplicate flag: --db"));
+    let expiry = run_ok(dir.path(), &["claim", "acquire", "n1", "agent-1"]);
+    assert_eq!(
+        expiry.stderr,
+        json_error("USAGE", 2, "missing required flag: --ttl or --expires-at")
+    );
+    let both = run_ok(
+        dir.path(),
+        &[
+            "claim",
+            "acquire",
+            "n1",
+            "agent-1",
+            "--ttl",
+            "1",
+            "--expires-at",
+            "2",
+        ],
+    );
+    assert_eq!(
+        both.stderr,
+        json_error("USAGE", 2, "conflicting flags: --ttl and --expires-at")
+    );
+}
+
+fn assert_equals_and_leading_flags(dir: &Path) {
+    let eq = run_ok(dir, &["store", "clock", "--format=json"]);
+    let spaced = run_ok(dir, &["store", "clock", "--format", "json"]);
+    assert_eq!(eq.exit_code, 0);
+    assert_eq!(eq.stdout, spaced.stdout);
+    let leading = run_ok(dir, &["--db", ".flygraph/flygraph.db", "store", "clock"]);
+    assert_eq!(leading.exit_code, 0);
+}
+
+fn assert_value_keeps_equals_token(dir: &Path) {
+    assert_eq!(run_ok(dir, &["vocab", "add", "node"]).exit_code, 0);
+    let kept = run_ok(dir, &["node", "record", "n1", "node", "--value", "--a=b"]);
+    assert_eq!(kept.exit_code, 0);
+    let got = run_ok(dir, &["node", "get", "n1", "--format", "text"]);
+    assert!(got.stdout.contains("--a=b"));
+}
+
+fn assert_short_help_version_and_help_command(dir: &Path) {
+    let short_help = run_ok(dir, &["-h"]);
+    assert_eq!(short_help.stdout, HELP_TEXT);
+    let short_ver = run_ok(dir, &["-V"]);
+    assert_eq!(short_ver.stdout, format!("{VERSION_TEXT}\n"));
+    let help_cmd = run_ok(dir, &["help", "store", "clock"]);
+    assert_eq!(help_cmd.exit_code, 0);
+    assert!(help_cmd.stdout.starts_with("store clock\n"));
+    let help_flags = run_ok(dir, &["node", "list", "--format", "text", "--help"]);
+    assert_eq!(help_flags.exit_code, 0);
+    assert!(help_flags.stdout.starts_with("node list\n"));
+    let dup = run_ok(dir, &["--db", "a", "store", "clock", "--db", "b"]);
+    assert_eq!(dup.stderr, json_error("USAGE", 2, "duplicate flag: --db"));
+}
+
+#[test]
+fn flag_equals_pre_subcommand_globals_short_help_and_help_command() {
+    let dir = TempDir::new();
+    assert_eq!(run_ok(dir.path(), &["init"]).exit_code, 0);
+    assert_equals_and_leading_flags(dir.path());
+    assert_value_keeps_equals_token(dir.path());
+    assert_short_help_version_and_help_command(dir.path());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 16,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn flag_equals_matches_spaced_global_flags(
+        path in "[a-z]{1,6}\\.db",
+    ) {
+        let dir = TempDir::new();
+        let init_eq = run_ok(dir.path(), &["init", &format!("--db={path}")]);
+        let init_sp = run_ok(dir.path(), &["init", "--db", &path]);
+        prop_assert_eq!(init_eq.exit_code, 0);
+        prop_assert_eq!(init_eq.stdout, init_sp.stdout);
+        let clock_eq = run_ok(dir.path(), &[&format!("--db={path}"), "store", "clock"]);
+        let clock_sp = run_ok(dir.path(), &["store", "clock", "--db", &path]);
+        prop_assert_eq!(clock_eq.stdout, clock_sp.stdout);
+    }
 }
