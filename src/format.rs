@@ -1,8 +1,8 @@
 use flygraph_core::{Change, ClaimRow, EdgeRow, NodeRow, Recorded};
 
-pub const HELP_TEXT: &str = "flygraph-cli\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
+pub const HELP_TEXT: &str = "flygraph\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
 
-pub const VERSION_TEXT: &str = "flygraph-cli 0.1.0";
+pub const VERSION_TEXT: &str = "flygraph 0.1.0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputFormat {

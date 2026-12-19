@@ -7,8 +7,8 @@ const K_LEASE: &str = "flygraph:lease";
 const RESERVED_PREFIX: &str = "flygraph:";
 const DEFAULT_DB_PATH: &str = ".flygraph/flygraph.db";
 const DEFAULT_LIMIT: u64 = 4294967295;
-const HELP_TEXT: &str = "flygraph-cli\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
-const VERSION_TEXT: &str = "flygraph-cli 0.1.0";
+const HELP_TEXT: &str = "flygraph\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
+const VERSION_TEXT: &str = "flygraph 0.1.0";
 const USAGE_INVALID: &str = "USAGE: invalid arguments";
 const USAGE_OVERFLOW: &str = "USAGE: now + ttl overflow";
 const USAGE_INVALID_WRITE: &str = "USAGE: invalid write";
@@ -1324,7 +1324,7 @@ fn utility_of(raw: &RawFlags) -> UtilityFlags {
     UtilityFlags {
         db: raw.db.clone(),
         now: raw.now,
-        format: raw.format.unwrap_or(OutputFormat::Text),
+        format: raw.format.unwrap_or(OutputFormat::Json),
     }
 }
 

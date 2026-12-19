@@ -91,7 +91,7 @@ pub fn run_cli_bin(
     clock: i64,
     uuid: &str,
 ) -> CliTraceOutput {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_flygraph-cli"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_flygraph"));
     command
         .current_dir(cwd)
         .args(argv)
@@ -108,7 +108,7 @@ pub fn run_cli_bin(
             command.env_remove("FLYGRAPH_DB");
         }
     }
-    let output = command.output().expect("run flygraph-cli");
+    let output = command.output().expect("run flygraph");
     let exit_code = output.status.code().expect("cli exit code") as u8;
     CliTraceOutput {
         exit_code,

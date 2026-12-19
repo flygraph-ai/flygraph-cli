@@ -667,7 +667,7 @@ fn utility_of(raw: &RawFlags) -> UtilityFlags {
     UtilityFlags {
         db: raw.db.clone(),
         now: raw.now,
-        format: raw.format.unwrap_or(OutputFormat::Text),
+        format: raw.format.unwrap_or(OutputFormat::Json),
     }
 }
 
