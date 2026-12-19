@@ -548,6 +548,10 @@ def parseArgs (argv : List String) : Except ExitCode Parsed :=
   match argv with
   | "--help" :: [] => .ok .help
   | "--version" :: [] => .ok .version
+  | "init" :: rest =>
+    match parseStore "init" (takePositionals rest).1 (takePositionals rest).2 with
+    | some cmd => .ok (.command cmd)
+    | none => .error .usageError
   | space :: action :: rest =>
     match parseCommand space action rest with
     | some cmd => .ok (.command cmd)
@@ -665,6 +669,7 @@ def formatLines (fmt : OutputFormat) (text : List String) (json : List String) :
 def helpText : String :=
   joinLines
     [ "flygraph-cli"
+    , "init"
     , "store init|clock"
     , "vocab list|add|retire"
     , "node record|retire|get|list|unclaimed|history"
@@ -941,6 +946,7 @@ theorem parseArgs_help (argv : List String) :
     · rfl
     · cases h
     · split at h <;> cases h
+    · split at h <;> cases h
     · cases h
   · intro h
     subst h
@@ -955,6 +961,7 @@ theorem parseArgs_version (argv : List String) :
     · cases h
     · rfl
     · split at h <;> cases h
+    · split at h <;> cases h
     · cases h
   · intro h
     subst h
@@ -966,7 +973,8 @@ theorem parse_requires_space_then_action (argv : List String) (p : Parsed)
     | .help => argv = ["--help"]
     | .version => argv = ["--version"]
     | .command cmd =>
-      ∃ rest, argv = cmd.spaceName :: cmd.actionName :: rest := by
+      (∃ rest, argv = cmd.spaceName :: cmd.actionName :: rest) ∨
+        (∃ u rest, cmd = .storeInit u ∧ argv = "init" :: rest) := by
   cases p with
   | help =>
     exact (parseArgs_help argv).mp h
@@ -977,31 +985,64 @@ theorem parse_requires_space_then_action (argv : List String) (p : Parsed)
     | nil =>
       cases h
     | cons space tail =>
-      cases tail with
-      | nil =>
-        by_cases hh : space = "--help"
-        · subst hh
-          simp [parseArgs] at h
-        · by_cases hv : space = "--version"
-          · subst hv
-            simp [parseArgs] at h
-          · simp [parseArgs, hh, hv] at h
-      | cons action rest =>
+      by_cases hi : space = "init"
+      · subst hi
         have hparse :
-            parseArgs (space :: action :: rest) =
-              match parseCommand space action rest with
+            parseArgs ("init" :: tail) =
+              match parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
               | some cmd => .ok (.command cmd)
               | none => .error .usageError := by
           simp [parseArgs]
         rw [hparse] at h
-        cases hc : parseCommand space action rest with
+        cases hp : parseStore "init" (takePositionals tail).1 (takePositionals tail).2 with
         | none =>
-          simp [hc] at h
+          simp [hp] at h
         | some cmd' =>
-          simp [hc] at h
+          simp [hp] at h
           cases h
-          have hs := parseCommand_names space action rest cmd hc
-          exact ⟨rest, by simp [hs.1, hs.2]⟩
+          have hinit : ∃ u, cmd = .storeInit u := by
+            unfold parseStore at hp
+            cases hf : parseFlagList (takePositionals tail).2 emptyRaw with
+            | none =>
+              simp [hf] at hp
+            | some raw =>
+              simp [hf] at hp
+              by_cases hn : noCommandFlags raw = true
+              · simp [hn] at hp
+                cases hpos : (takePositionals tail).1 with
+                | nil =>
+                  simp [hpos] at hp
+                  exact ⟨utilityOf raw, hp.symm⟩
+                | cons _ _ =>
+                  simp [hpos] at hp
+              · simp [hn] at hp
+          rcases hinit with ⟨u, hu⟩
+          exact Or.inr ⟨u, tail, hu, rfl⟩
+      · cases tail with
+        | nil =>
+          by_cases hh : space = "--help"
+          · subst hh
+            simp [parseArgs] at h
+          · by_cases hv : space = "--version"
+            · subst hv
+              simp [parseArgs] at h
+            · simp [parseArgs, hh, hv, hi] at h
+        | cons action rest =>
+          have hparse :
+              parseArgs (space :: action :: rest) =
+                match parseCommand space action rest with
+                | some cmd => .ok (.command cmd)
+                | none => .error .usageError := by
+            simp [parseArgs]
+          rw [hparse] at h
+          cases hc : parseCommand space action rest with
+          | none =>
+            simp [hc] at h
+          | some cmd' =>
+            simp [hc] at h
+            cases h
+            have hs := parseCommand_names space action rest cmd hc
+            exact Or.inl ⟨rest, by simp [hs.1, hs.2]⟩
 
 theorem okOut_contract (s : String) : StreamOk (okOut s) := by
   simp [StreamOk, okOut]
@@ -3219,13 +3260,27 @@ theorem leading_flag_usage (st : CliState) (env : CliEnv) (flag : String)
       · exact (hhelp (by simp [hargv, hh])).elim
       · by_cases hv : x = "--version"
         · exact (hversion (by simp [hargv, hv])).elim
-        · simp [stepCli, parseArgs, hargv, hh, hv, errOut]
+        · have hi : x ≠ "init" := by
+            intro hx
+            subst hx
+            simp [isFlag] at hflag
+          simp [stepCli, parseArgs, hargv, hh, hv, hi, errOut]
     | cons action rest =>
+      have hi : x ≠ "init" := by
+        intro hx
+        subst hx
+        simp [isFlag] at hflag
       have hparse : parseArgs (x :: action :: rest) = .error .usageError := by
-        unfold parseArgs
+        have hred :
+            parseArgs (x :: action :: rest) =
+              match parseCommand x action rest with
+              | some cmd => .ok (.command cmd)
+              | none => .error .usageError := by
+          simp [parseArgs]
+        rw [hred]
         cases hc : parseCommand x action rest with
         | none =>
-          simp [hc]
+          rfl
         | some cmd =>
           have hs := parseCommand_names x action rest cmd hc
           have hspace : cmd.spaceName = x := hs.1
