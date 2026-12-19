@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name || github.ref }}
       - name: Zero-comment check
@@ -93,7 +93,7 @@ jobs:
             bin: flygraph.exe
             kind: windows
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name || github.ref }}
       - name: Install Rust
@@ -179,7 +179,7 @@ jobs:
             tar -czf "flygraph-${TAG}-${TARGET}.tar.gz" "$STAGE"
           fi
       - name: Upload archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flygraph-${{ matrix.target }}
           path: flygraph-*.${{ matrix.archive }}
@@ -191,7 +191,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -201,7 +201,7 @@ jobs:
           sha256sum flygraph-*.tar.gz flygraph-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload SHA256SUMS.txt
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SHA256SUMS
           path: dist/SHA256SUMS.txt
