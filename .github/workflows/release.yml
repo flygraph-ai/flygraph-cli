@@ -1,0 +1,207 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zero-comment check
+        run: python3 .github/zero_comments.py
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Install Lean
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          toolchain=$(tr -d '[:space:]' < lean-toolchain)
+          elan toolchain install "$toolchain"
+          elan default "$toolchain"
+          lean --version
+          case "$toolchain" in
+            leanprover/lean4:v4.37.1) ;;
+            *)
+              printf 'unexpected lean-toolchain %s\n' "$toolchain" >&2
+              exit 1
+              ;;
+          esac
+          lean --version | grep -F "version 4.37.1"
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "flygraph-cli"))')
+          expected="v$version"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            printf 'tag %s does not match Cargo.toml version %s\n' "$GITHUB_REF_NAME" "$expected" >&2
+            exit 1
+          fi
+      - name: cargo test --locked
+        run: cargo test --locked
+  build:
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: flygraph
+            kind: native
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: flygraph
+            kind: darwin-cross
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: flygraph
+            kind: native
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin: flygraph
+            kind: native
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            bin: flygraph
+            kind: musl
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: flygraph.exe
+            kind: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+          cargo --version
+      - name: Install musl tools
+        if: matrix.kind == 'musl'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build
+        if: matrix.kind != 'musl'
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Build musl
+        if: matrix.kind == 'musl'
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Verify Darwin cross architecture
+        if: matrix.kind == 'darwin-cross'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          info=$(file "$bin")
+          printf '%s\n' "$info"
+          printf '%s\n' "$info" | grep -F x86_64
+      - name: Verify musl static linkage
+        if: matrix.kind == 'musl'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          file_out=$(file "$bin")
+          printf '%s\n' "$file_out"
+          ldd_out=$(ldd "$bin" 2>&1 || true)
+          printf '%s\n' "$ldd_out"
+          printf '%s\n' "$file_out" | grep -E 'statically linked|static-pie linked'
+          printf '%s\n' "$ldd_out" | grep -E 'not a dynamic executable|statically linked'
+      - name: Smoke-test binary
+        if: matrix.kind != 'windows' && matrix.kind != 'darwin-cross'
+        shell: bash
+        run: |
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "./${{ matrix.bin }}"
+          "./${{ matrix.bin }}" --version
+      - name: Smoke-test Windows binary
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          Copy-Item "target/${{ matrix.target }}/release/flygraph.exe" ".\flygraph.exe"
+          .\flygraph.exe --version
+      - name: Package archive
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="dryrun-${GITHUB_SHA::7}"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          TARGET="${{ matrix.target }}"
+          BIN="${{ matrix.bin }}"
+          ARCHIVE="${{ matrix.archive }}"
+          STAGE="flygraph-${TAG}-${TARGET}"
+          mkdir -p "$STAGE"
+          cp "target/${TARGET}/release/${BIN}" "$STAGE/"
+          cp LICENSE README.md "$STAGE/"
+          if [ "$ARCHIVE" = "zip" ]; then
+            if command -v 7z >/dev/null 2>&1; then
+              7z a -tzip "flygraph-${TAG}-${TARGET}.zip" "$STAGE"
+            else
+              tar -a -cf "flygraph-${TAG}-${TARGET}.zip" "$STAGE"
+            fi
+          else
+            tar -czf "flygraph-${TAG}-${TARGET}.tar.gz" "$STAGE"
+          fi
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: flygraph-${{ matrix.target }}
+          path: flygraph-*.${{ matrix.archive }}
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum flygraph-*.tar.gz flygraph-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload SHA256SUMS.txt
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
