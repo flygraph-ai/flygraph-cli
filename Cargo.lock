@@ -167,8 +167,9 @@ dependencies = [
 
 [[package]]
 name = "flygraph-core"
-version = "0.7.0"
-source = "git+https://github.com/flygraph-ai/flygraph-core?rev=fb18a2160638d68f22aa0c8a90a073cf57d1b23b#fb18a2160638d68f22aa0c8a90a073cf57d1b23b"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704a0c5bc0656e6b34d07bfc949e3afc40deaba2abf3b52f85560e18d4b616e9"
 dependencies = [
  "rusqlite",
  "uuid",
