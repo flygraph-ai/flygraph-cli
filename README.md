@@ -16,9 +16,17 @@ cargo install --path .
 
 The binary name is `flygraph`.
 
-Run `flygraph --help` to print the command list, global flags, and exit codes.
+Run `flygraph --help`, `flygraph -h`, or `flygraph help` to print the command list, global flags, and exit codes.
+
+Run `flygraph --version` or `flygraph -V` to print the program version.
 
 Run `flygraph <space> --help` or `flygraph <space> <action> --help` to print the contract for that command.
+
+Run `flygraph help <space>` or `flygraph help <space> <action>` to print the same contract.
+
+Write a flag as `--flag value` or `--flag=value`.
+
+Put `--db`, `--now`, and `--format` before the command or after the command arguments.
 
 Run `flygraph init` or `flygraph store init` to create a store.
 

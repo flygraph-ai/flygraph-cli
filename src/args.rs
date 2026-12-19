@@ -168,95 +168,198 @@ fn is_help_leaf(space: &str, action: &str) -> bool {
     )
 }
 
-fn parse_help(argv: &[String]) -> Option<HelpTopic> {
-    match argv {
-        [flag] if flag == "--help" => Some(HelpTopic::Root),
-        [init, flag] if init == "init" && flag == "--help" => {
-            Some(HelpTopic::Leaf("store".to_string(), "init".to_string()))
-        }
-        [space, flag] if flag == "--help" && is_help_space(space) => {
-            Some(HelpTopic::Space(space.clone()))
-        }
-        [space, action, flag] if flag == "--help" && is_help_leaf(space, action) => {
+fn help_topic_of(pos: &[String]) -> Option<HelpTopic> {
+    match pos {
+        [] => Some(HelpTopic::Root),
+        [init] if init == "init" => Some(HelpTopic::Leaf("store".to_string(), "init".to_string())),
+        [space] if is_help_space(space) => Some(HelpTopic::Space(space.clone())),
+        [space, action] if is_help_leaf(space, action) => {
             Some(HelpTopic::Leaf(space.clone(), action.clone()))
         }
         _ => None,
     }
 }
 
-pub fn requested_format(argv: &[String]) -> OutputFormat {
-    let mut fmt = OutputFormat::Json;
+fn help_walk(argv: &[String]) -> Option<(usize, Vec<String>, RawFlags)> {
+    let mut n = 0;
+    let mut pos = Vec::new();
+    let mut raw = RawFlags::empty();
     let mut i = 0;
     while i < argv.len() {
-        fmt = scan_format_at(argv, i, fmt);
+        let t = &argv[i];
+        if is_help_flag(t) {
+            n += 1;
+            i += 1;
+            continue;
+        }
+        if is_version_flag(t) {
+            return None;
+        }
+        let (name, eqv) = split_eq_flag(t);
+        if is_global_name(&name) {
+            i = apply_help_global(argv, i, &name, eqv, &mut raw)?;
+            continue;
+        }
+        if is_flag(t) {
+            return None;
+        }
+        pos.push(t.clone());
         i += 1;
     }
-    fmt
+    Some((n, pos, raw))
 }
 
-fn scan_format_at(argv: &[String], i: usize, fmt: OutputFormat) -> OutputFormat {
-    if argv.get(i).map(String::as_str) != Some("--format") {
-        return fmt;
-    }
-    match argv.get(i + 1).map(String::as_str) {
-        Some("text") => OutputFormat::Text,
-        Some("json") => OutputFormat::Json,
-        _ => fmt,
-    }
-}
-
-pub fn parse_args(argv: &[String]) -> Result<Parsed, ()> {
-    if let Some(topic) = parse_help(argv) {
-        return Ok(Parsed::Help(topic));
-    }
-    if argv == ["--version"] {
-        return Ok(Parsed::Version);
-    }
-    if let Some((head, rest)) = argv.split_first()
-        && head == "init"
-    {
-        return parse_init_alias(rest);
-    }
-    parse_space_action(argv)
-}
-
-fn parse_init_alias(rest: &[String]) -> Result<Parsed, ()> {
-    let (pos, flags) = take_positionals(rest);
-    match parse_store("init", &pos, &flags) {
-        Some(cmd) => Ok(Parsed::Command(cmd)),
-        None => Err(()),
+fn apply_help_global(
+    argv: &[String],
+    i: usize,
+    name: &str,
+    eqv: Option<String>,
+    raw: &mut RawFlags,
+) -> Option<usize> {
+    match eqv {
+        Some(value) => {
+            apply_named_flag(name, &value, raw)?;
+            Some(i + 1)
+        }
+        None => {
+            let value = argv.get(i + 1)?;
+            apply_named_flag(name, value, raw)?;
+            Some(i + 2)
+        }
     }
 }
 
-fn parse_space_action(argv: &[String]) -> Result<Parsed, ()> {
-    let [space, action, rest @ ..] = argv else {
-        return Err(());
-    };
-    match parse_command(space, action, rest) {
-        Some(cmd) => Ok(Parsed::Command(cmd)),
-        None => Err(()),
+fn drop_help_command(pos: &[String]) -> Vec<String> {
+    match pos {
+        [help, rest @ ..] if help == "help" => rest.to_vec(),
+        _ => pos.to_vec(),
     }
 }
 
-fn parse_command(space: &str, action: &str, rest: &[String]) -> Option<CliCmd> {
-    let (pos, flags) = take_positionals(rest);
-    parsed_for(space, action, &pos, &flags)
-}
-
-fn parsed_for(space: &str, action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd> {
-    match space {
-        "store" => parse_store(action, pos, flags),
-        "vocab" => parse_vocab(action, pos, flags),
-        "node" => parse_node(action, pos, flags),
-        "edge" => parse_edge(action, pos, flags),
-        "claim" => parse_claim(action, pos, flags),
-        "event" => parse_event(action, pos, flags),
+fn parse_help(argv: &[String]) -> Option<HelpTopic> {
+    let (n, pos, _) = help_walk(argv)?;
+    if n > 1 {
+        return None;
+    }
+    if n == 1 {
+        return help_topic_of(&pos);
+    }
+    match pos.first().map(String::as_str) {
+        Some("help") => help_topic_of(&drop_help_command(&pos)),
         _ => None,
     }
 }
 
-fn parse_store(action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd> {
-    let raw = parse_flag_list(flags)?;
+pub fn requested_format(argv: &[String]) -> OutputFormat {
+    requested_format_go(OutputFormat::Json, argv)
+}
+
+fn requested_format_go(fmt: OutputFormat, argv: &[String]) -> OutputFormat {
+    let mut fmt = fmt;
+    let mut i = 0;
+    while i < argv.len() {
+        let (next_fmt, next_i) = scan_format_at(argv, i, fmt);
+        fmt = next_fmt;
+        i = next_i;
+    }
+    fmt
+}
+
+fn scan_format_at(argv: &[String], i: usize, fmt: OutputFormat) -> (OutputFormat, usize) {
+    let Some(tok) = argv.get(i) else {
+        return (fmt, i + 1);
+    };
+    let (name, eqv) = split_eq_flag(tok);
+    if name == "--format" {
+        return scan_format_value(argv, i, eqv, fmt);
+    }
+    if eqv.is_some() {
+        return (fmt, i + 1);
+    }
+    if is_known_flag(&name) {
+        if argv.get(i + 1).is_some() {
+            (fmt, i + 2)
+        } else {
+            (fmt, argv.len())
+        }
+    } else {
+        (fmt, i + 1)
+    }
+}
+
+fn scan_format_value(
+    argv: &[String],
+    i: usize,
+    eqv: Option<String>,
+    fmt: OutputFormat,
+) -> (OutputFormat, usize) {
+    match eqv.as_deref() {
+        Some("text") => (OutputFormat::Text, i + 1),
+        Some("json") => (OutputFormat::Json, i + 1),
+        Some(_) => (fmt, i + 1),
+        None => match argv.get(i + 1).map(String::as_str) {
+            Some("text") => (OutputFormat::Text, i + 2),
+            Some("json") => (OutputFormat::Json, i + 2),
+            _ => (fmt, i + 1),
+        },
+    }
+}
+
+pub fn parse_args(argv: &[String]) -> Result<Parsed, UsageReason> {
+    match parse_args_ok(argv) {
+        Some(parsed) => Ok(parsed),
+        None => Err(diagnose_usage(argv)),
+    }
+}
+
+fn parse_args_ok(argv: &[String]) -> Option<Parsed> {
+    if let Some(topic) = parse_help(argv) {
+        return Some(Parsed::Help(topic));
+    }
+    if argv == ["--version"] || argv == ["-V"] {
+        return Some(Parsed::Version);
+    }
+    parse_main(argv)
+}
+
+fn parse_main(argv: &[String]) -> Option<Parsed> {
+    let (lead, rest) = take_global_tokens(argv);
+    let raw0 = parse_flag_list(&lead)?;
+    match rest.as_slice() {
+        [init, more @ ..] if init == "init" => {
+            let (pos, flags) = take_positionals(more);
+            parse_store("init", &pos, &flags, raw0).map(Parsed::Command)
+        }
+        [space, action, more @ ..] => parse_command(space, action, more, raw0).map(Parsed::Command),
+        _ => None,
+    }
+}
+
+fn parse_command(space: &str, action: &str, rest: &[String], raw0: RawFlags) -> Option<CliCmd> {
+    let (pos, flags) = take_positionals(rest);
+    parsed_for(space, action, &pos, &flags, raw0)
+}
+
+fn parsed_for(
+    space: &str,
+    action: &str,
+    pos: &[String],
+    flags: &[String],
+    raw0: RawFlags,
+) -> Option<CliCmd> {
+    match space {
+        "store" => parse_store(action, pos, flags, raw0),
+        "vocab" => parse_vocab(action, pos, flags, raw0),
+        "node" => parse_node(action, pos, flags, raw0),
+        "edge" => parse_edge(action, pos, flags, raw0),
+        "claim" => parse_claim(action, pos, flags, raw0),
+        "event" => parse_event(action, pos, flags, raw0),
+        _ => None,
+    }
+}
+
+fn parse_store(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) -> Option<CliCmd> {
+    let raw = parse_flag_list_from(flags, raw0)?;
     if !no_command_flags(&raw) {
         return None;
     }
@@ -268,8 +371,8 @@ fn parse_store(action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd>
     }
 }
 
-fn parse_vocab(action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd> {
-    let raw = parse_flag_list(flags)?;
+fn parse_vocab(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) -> Option<CliCmd> {
+    let raw = parse_flag_list_from(flags, raw0)?;
     if !no_command_flags(&raw) {
         return None;
     }
@@ -282,8 +385,8 @@ fn parse_vocab(action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd>
     }
 }
 
-fn parse_node(action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd> {
-    let raw = parse_flag_list(flags)?;
+fn parse_node(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) -> Option<CliCmd> {
+    let raw = parse_flag_list_from(flags, raw0)?;
     let u = utility_of(&raw);
     match action {
         "record" => parse_node_record(pos, &raw, u),
@@ -375,8 +478,8 @@ fn node_list_flags_ok(raw: &RawFlags) -> bool {
         && raw.after.is_none()
 }
 
-fn parse_edge(action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd> {
-    let raw = parse_flag_list(flags)?;
+fn parse_edge(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) -> Option<CliCmd> {
+    let raw = parse_flag_list_from(flags, raw0)?;
     let u = utility_of(&raw);
     match action {
         "record" => parse_edge_record(pos, &raw, u),
@@ -446,8 +549,8 @@ fn edge_list_flags_ok(raw: &RawFlags) -> bool {
         && raw.after.is_none()
 }
 
-fn parse_claim(action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd> {
-    let raw = parse_flag_list(flags)?;
+fn parse_claim(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) -> Option<CliCmd> {
+    let raw = parse_flag_list_from(flags, raw0)?;
     let u = utility_of(&raw);
     match action {
         "acquire" => parse_claim_acquire(pos, &raw, u),
@@ -521,8 +624,8 @@ fn parse_claim_list(pos: &[String], raw: &RawFlags, u: UtilityFlags) -> Option<C
     Some(CliCmd::ClaimList(u))
 }
 
-fn parse_event(action: &str, pos: &[String], flags: &[String]) -> Option<CliCmd> {
-    let raw = parse_flag_list(flags)?;
+fn parse_event(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) -> Option<CliCmd> {
+    let raw = parse_flag_list_from(flags, raw0)?;
     if action != "list" || !pos.is_empty() || !event_list_flags_ok(&raw) {
         return None;
     }
@@ -545,7 +648,10 @@ fn event_list_flags_ok(raw: &RawFlags) -> bool {
 }
 
 fn parse_flag_list(flags: &[String]) -> Option<RawFlags> {
-    let mut raw = RawFlags::empty();
+    parse_flag_list_from(flags, RawFlags::empty())
+}
+
+fn parse_flag_list_from(flags: &[String], mut raw: RawFlags) -> Option<RawFlags> {
     let mut i = 0;
     while i < flags.len() {
         i = apply_flag_at(flags, i, &mut raw)?;
@@ -555,9 +661,39 @@ fn parse_flag_list(flags: &[String]) -> Option<RawFlags> {
 
 fn apply_flag_at(flags: &[String], i: usize, raw: &mut RawFlags) -> Option<usize> {
     let flag = flags.get(i)?;
-    let value = flags.get(i + 1)?;
-    apply_named_flag(flag, value, raw)?;
-    Some(i + 2)
+    let (name, eqv) = split_eq_flag(flag);
+    match eqv {
+        Some(value) => {
+            apply_named_flag(&name, &value, raw)?;
+            Some(i + 1)
+        }
+        None => {
+            let value = flags.get(i + 1)?;
+            apply_named_flag(&name, value, raw)?;
+            Some(i + 2)
+        }
+    }
+}
+
+fn take_global_tokens(argv: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut lead = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let (name, eqv) = split_eq_flag(&argv[i]);
+        if !is_global_name(&name) {
+            break;
+        }
+        lead.push(argv[i].clone());
+        if eqv.is_some() {
+            i += 1;
+        } else if i + 1 < argv.len() {
+            lead.push(argv[i + 1].clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (lead, argv[i..].to_vec())
 }
 
 fn apply_named_flag(flag: &str, value: &str, raw: &mut RawFlags) -> Option<()> {
@@ -790,6 +926,42 @@ fn is_flag(s: &str) -> bool {
     s.starts_with("--")
 }
 
+fn is_help_flag(s: &str) -> bool {
+    s == "--help" || s == "-h"
+}
+
+fn is_version_flag(s: &str) -> bool {
+    s == "--version" || s == "-V"
+}
+
+fn split_eq_flag(tok: &str) -> (String, Option<String>) {
+    if !tok.starts_with("--") {
+        return (tok.to_string(), None);
+    }
+    match tok.split_once('=') {
+        Some((name, value)) => (name.to_string(), Some(value.to_string())),
+        None => (tok.to_string(), None),
+    }
+}
+
+fn is_global_name(name: &str) -> bool {
+    name == "--db" || name == "--now" || name == "--format"
+}
+
+fn is_known_flag(name: &str) -> bool {
+    is_global_name(name)
+        || name == "--value"
+        || name == "--all-of"
+        || name == "--none-of"
+        || name == "--limit"
+        || name == "--from"
+        || name == "--to"
+        || name == "--expires-at"
+        || name == "--ttl"
+        || name == "--claim-id"
+        || name == "--after"
+}
+
 pub fn is_uuid(s: &str) -> bool {
     let cs: Vec<char> = s.chars().collect();
     cs.len() == 36
@@ -916,5 +1088,472 @@ pub fn resolve_expiry(now: i64, spec: &ExpirySpec) -> Option<i64> {
     match spec {
         ExpirySpec::ExpiresAt(t) => Some(*t),
         ExpirySpec::Ttl(d) => now.checked_add(*d),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UsageReason {
+    MissingCommand,
+    UnknownCommand(String),
+    UnknownFlag(String),
+    DuplicateFlag(String),
+    MissingValue(String),
+    InvalidValue(String),
+    FlagNotAllowed(String),
+    MissingExpiry,
+    ExclusiveExpiry,
+    ExclusiveFromTo,
+    MissingArgument(String),
+    UnexpectedArgument(String),
+    InvalidArgument(String),
+}
+
+pub fn usage_message(reason: &UsageReason) -> String {
+    match reason {
+        UsageReason::MissingCommand => "missing command".to_string(),
+        UsageReason::UnknownCommand(name) => format!("unknown command: {name}"),
+        UsageReason::UnknownFlag(flag) => format!("unknown flag: {flag}"),
+        UsageReason::DuplicateFlag(flag) => format!("duplicate flag: {flag}"),
+        UsageReason::MissingValue(flag) => format!("missing value for flag: {flag}"),
+        UsageReason::InvalidValue(flag) => format!("invalid value for flag: {flag}"),
+        UsageReason::FlagNotAllowed(flag) => format!("flag not allowed: {flag}"),
+        UsageReason::MissingExpiry => "missing required flag: --ttl or --expires-at".to_string(),
+        UsageReason::ExclusiveExpiry => "conflicting flags: --ttl and --expires-at".to_string(),
+        UsageReason::ExclusiveFromTo => "conflicting flags: --from and --to".to_string(),
+        UsageReason::MissingArgument(name) => format!("missing argument: {name}"),
+        UsageReason::UnexpectedArgument(arg) => format!("unexpected argument: {arg}"),
+        UsageReason::InvalidArgument(arg) => format!("invalid argument: {arg}"),
+    }
+}
+
+fn count_flags(argv: &[String], pred: fn(&str) -> bool) -> usize {
+    argv.iter().filter(|t| pred(t)).count()
+}
+
+fn first_match(argv: &[String], pred: fn(&str) -> bool) -> Option<String> {
+    argv.iter().find(|t| pred(t)).cloned()
+}
+
+fn flag_dup(name: &str, raw: &RawFlags) -> bool {
+    match name {
+        "--db" => raw.db.is_some(),
+        "--now" => raw.now.is_some(),
+        "--format" => raw.format.is_some(),
+        "--value" => raw.value.is_some(),
+        "--limit" => raw.limit.is_some(),
+        "--from" => raw.from_node.is_some(),
+        "--to" => raw.to_node.is_some(),
+        "--expires-at" => raw.expires_at.is_some(),
+        "--ttl" => raw.ttl.is_some(),
+        "--claim-id" => raw.claim_id.is_some(),
+        "--after" => raw.after.is_some(),
+        _ => false,
+    }
+}
+
+fn diagnose_flag_value(name: &str, value: &str, raw: &RawFlags) -> Option<UsageReason> {
+    if flag_dup(name, raw) {
+        return Some(UsageReason::DuplicateFlag(name.to_string()));
+    }
+    let mut probe = raw.clone();
+    if apply_named_flag(name, value, &mut probe).is_none() {
+        Some(UsageReason::InvalidValue(name.to_string()))
+    } else {
+        None
+    }
+}
+
+fn diagnose_flags(flags: &[String], mut raw: RawFlags) -> Result<RawFlags, UsageReason> {
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = &flags[i];
+        let (name, eqv) = split_eq_flag(flag);
+        if is_help_flag(flag) || flag.starts_with("--help=") {
+            return Err(UsageReason::FlagNotAllowed("--help".to_string()));
+        }
+        if is_version_flag(flag) || flag.starts_with("--version=") {
+            return Err(UsageReason::FlagNotAllowed("--version".to_string()));
+        }
+        if !is_known_flag(&name) {
+            return Err(UsageReason::UnknownFlag(name));
+        }
+        match eqv {
+            Some(value) => {
+                if let Some(reason) = diagnose_flag_value(&name, &value, &raw) {
+                    return Err(reason);
+                }
+                apply_named_flag(&name, &value, &mut raw)
+                    .ok_or_else(|| UsageReason::InvalidValue(name.clone()))?;
+                i += 1;
+            }
+            None => {
+                let Some(value) = flags.get(i + 1) else {
+                    return Err(UsageReason::MissingValue(name));
+                };
+                if let Some(reason) = diagnose_flag_value(&name, value, &raw) {
+                    return Err(reason);
+                }
+                apply_named_flag(&name, value, &mut raw)
+                    .ok_or_else(|| UsageReason::InvalidValue(name.clone()))?;
+                i += 2;
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn first_disallowed(space: &str, action: &str, raw: &RawFlags) -> Option<String> {
+    match (space, action) {
+        ("node", "record") => first_disallowed_record(raw),
+        ("node", "list") | ("node", "unclaimed") => first_disallowed_node_list(raw),
+        ("edge", "list") => first_disallowed_edge_list(raw),
+        ("claim", "acquire") | ("claim", "transfer") => first_disallowed_claim(raw),
+        ("event", "list") => first_disallowed_event(raw),
+        _ => first_disallowed_plain(raw),
+    }
+}
+
+fn first_disallowed_record(raw: &RawFlags) -> Option<String> {
+    if !raw.all_of.is_empty() {
+        Some("--all-of".to_string())
+    } else if !raw.none_of.is_empty() {
+        Some("--none-of".to_string())
+    } else if raw.limit.is_some() {
+        Some("--limit".to_string())
+    } else {
+        first_edge_claim_event(raw)
+    }
+}
+
+fn first_edge_claim_event(raw: &RawFlags) -> Option<String> {
+    if raw.from_node.is_some() {
+        Some("--from".to_string())
+    } else if raw.to_node.is_some() {
+        Some("--to".to_string())
+    } else if raw.expires_at.is_some() {
+        Some("--expires-at".to_string())
+    } else if raw.ttl.is_some() {
+        Some("--ttl".to_string())
+    } else if raw.claim_id.is_some() {
+        Some("--claim-id".to_string())
+    } else if raw.after.is_some() {
+        Some("--after".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_disallowed_node_list(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else {
+        first_edge_claim_event(raw)
+    }
+}
+
+fn first_disallowed_edge_list(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else if !raw.all_of.is_empty() {
+        Some("--all-of".to_string())
+    } else if !raw.none_of.is_empty() {
+        Some("--none-of".to_string())
+    } else if raw.limit.is_some() {
+        Some("--limit".to_string())
+    } else if raw.expires_at.is_some() {
+        Some("--expires-at".to_string())
+    } else if raw.ttl.is_some() {
+        Some("--ttl".to_string())
+    } else if raw.claim_id.is_some() {
+        Some("--claim-id".to_string())
+    } else if raw.after.is_some() {
+        Some("--after".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_disallowed_claim(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else if !raw.all_of.is_empty() {
+        Some("--all-of".to_string())
+    } else if !raw.none_of.is_empty() {
+        Some("--none-of".to_string())
+    } else if raw.limit.is_some() {
+        Some("--limit".to_string())
+    } else if raw.from_node.is_some() {
+        Some("--from".to_string())
+    } else if raw.to_node.is_some() {
+        Some("--to".to_string())
+    } else if raw.after.is_some() {
+        Some("--after".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_disallowed_event(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else if !raw.all_of.is_empty() {
+        Some("--all-of".to_string())
+    } else if !raw.none_of.is_empty() {
+        Some("--none-of".to_string())
+    } else if raw.from_node.is_some() {
+        Some("--from".to_string())
+    } else if raw.to_node.is_some() {
+        Some("--to".to_string())
+    } else if raw.expires_at.is_some() {
+        Some("--expires-at".to_string())
+    } else if raw.ttl.is_some() {
+        Some("--ttl".to_string())
+    } else if raw.claim_id.is_some() {
+        Some("--claim-id".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_disallowed_plain(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else if !raw.all_of.is_empty() {
+        Some("--all-of".to_string())
+    } else if !raw.none_of.is_empty() {
+        Some("--none-of".to_string())
+    } else if raw.limit.is_some() {
+        Some("--limit".to_string())
+    } else {
+        first_edge_claim_event(raw)
+    }
+}
+
+fn expected_positionals(space: &str, action: &str) -> &'static [&'static str] {
+    match (space, action) {
+        ("vocab", "add") | ("vocab", "retire") => &["kind"],
+        ("node", "record") => &["node_id", "kind"],
+        ("node", "retire") | ("node", "get") | ("node", "history") => &["node_id"],
+        ("edge", "record") => &["edge_id", "src_node_id", "dst_node_id", "kind"],
+        ("edge", "retire") => &["edge_id", "src_node_id", "dst_node_id"],
+        ("edge", "get") => &["edge_id"],
+        ("claim", "acquire") => &["node_id", "holder"],
+        ("claim", "retire") => &["claim_id"],
+        ("claim", "transfer") => &["claim_id", "holder"],
+        ("claim", "get") | ("claim", "history") => &["node_id"],
+        _ => &[],
+    }
+}
+
+fn diagnose_positionals(space: &str, action: &str, pos: &[String]) -> UsageReason {
+    let need = expected_positionals(space, action);
+    if pos.len() < need.len() {
+        return UsageReason::MissingArgument(need[pos.len()].to_string());
+    }
+    if pos.len() > need.len() {
+        return UsageReason::UnexpectedArgument(pos[need.len()].clone());
+    }
+    if space == "claim" && (action == "retire" || action == "transfer") {
+        let cid = pos.first().cloned().unwrap_or_default();
+        return UsageReason::InvalidArgument(cid);
+    }
+    UsageReason::InvalidArgument(pos.first().cloned().unwrap_or_default())
+}
+
+fn diagnose_constraints(space: &str, action: &str, raw: &RawFlags) -> Option<UsageReason> {
+    if space == "edge" && action == "list" && raw.from_node.is_some() && raw.to_node.is_some() {
+        return Some(UsageReason::ExclusiveFromTo);
+    }
+    if space == "claim" && (action == "acquire" || action == "transfer") {
+        return match (raw.expires_at, raw.ttl) {
+            (Some(_), Some(_)) => Some(UsageReason::ExclusiveExpiry),
+            (None, None) => Some(UsageReason::MissingExpiry),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn diagnose_leaf(space: &str, action: &str, rest: &[String], raw0: RawFlags) -> UsageReason {
+    let (pos, flags) = take_positionals(rest);
+    match diagnose_flags(&flags, raw0) {
+        Err(reason) => reason,
+        Ok(raw) => {
+            if let Some(flag) = first_disallowed(space, action, &raw) {
+                UsageReason::FlagNotAllowed(flag)
+            } else if let Some(reason) = diagnose_constraints(space, action, &raw) {
+                reason
+            } else {
+                diagnose_positionals(space, action, &pos)
+            }
+        }
+    }
+}
+
+fn diagnose_shape(rest: &[String], raw0: RawFlags) -> UsageReason {
+    match rest {
+        [] => UsageReason::MissingCommand,
+        [tok, more @ ..] if tok == "init" => diagnose_leaf("store", "init", more, raw0),
+        [tok, ..] if is_flag(tok) => match diagnose_flags(rest, raw0) {
+            Err(reason) => reason,
+            Ok(_) => UsageReason::MissingCommand,
+        },
+        [tok, _more @ ..] if !is_help_space(tok) => UsageReason::UnknownCommand(tok.clone()),
+        [_] => UsageReason::MissingArgument("action".to_string()),
+        [_space, action, more @ ..] if is_flag(action) => {
+            let mut flags = vec![action.clone()];
+            flags.extend(more.iter().cloned());
+            match diagnose_flags(&flags, raw0) {
+                Err(reason) => reason,
+                Ok(_) => UsageReason::MissingArgument("action".to_string()),
+            }
+        }
+        [space, action, _more @ ..] if !is_help_leaf(space, action) => {
+            UsageReason::UnknownCommand(action.clone())
+        }
+        [space, action, more @ ..] => diagnose_leaf(space, action, more, raw0),
+    }
+}
+
+fn diagnose_help_pos(pos: &[String]) -> UsageReason {
+    match pos {
+        [] => UsageReason::MissingCommand,
+        [init] if init == "init" => UsageReason::MissingCommand,
+        [space] if is_help_space(space) => UsageReason::MissingCommand,
+        [space] => UsageReason::UnknownCommand(space.clone()),
+        [space, action] if is_help_leaf(space, action) => UsageReason::MissingCommand,
+        [space, action] if is_help_space(space) => UsageReason::UnknownCommand(action.clone()),
+        [space, _] => UsageReason::UnknownCommand(space.clone()),
+        [extra, ..] => UsageReason::UnexpectedArgument(extra.clone()),
+    }
+}
+
+fn diagnose_help_walk(argv: &[String], mut raw: RawFlags) -> Result<Vec<String>, UsageReason> {
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let t = &argv[i];
+        if is_help_flag(t) {
+            i += 1;
+            continue;
+        }
+        if is_version_flag(t) {
+            return Err(UsageReason::FlagNotAllowed(t.clone()));
+        }
+        if t.starts_with("--help=") {
+            return Err(UsageReason::UnknownFlag("--help".to_string()));
+        }
+        if t.starts_with("--version=") {
+            return Err(UsageReason::UnknownFlag("--version".to_string()));
+        }
+        let (name, eqv) = split_eq_flag(t);
+        if is_global_name(&name) {
+            i = diagnose_help_global(argv, i, &name, eqv, &mut raw)?;
+            continue;
+        }
+        if is_flag(t) {
+            if is_known_flag(&name) {
+                return Err(UsageReason::FlagNotAllowed(name));
+            }
+            return Err(UsageReason::UnknownFlag(name));
+        }
+        pos.push(t.clone());
+        i += 1;
+    }
+    Ok(pos)
+}
+
+fn diagnose_help_global(
+    argv: &[String],
+    i: usize,
+    name: &str,
+    eqv: Option<String>,
+    raw: &mut RawFlags,
+) -> Result<usize, UsageReason> {
+    match eqv {
+        Some(value) => {
+            if let Some(reason) = diagnose_flag_value(name, &value, raw) {
+                return Err(reason);
+            }
+            apply_named_flag(name, &value, raw)
+                .ok_or_else(|| UsageReason::InvalidValue(name.to_string()))?;
+            Ok(i + 1)
+        }
+        None => {
+            let Some(value) = argv.get(i + 1) else {
+                return Err(UsageReason::MissingValue(name.to_string()));
+            };
+            if let Some(reason) = diagnose_flag_value(name, value, raw) {
+                return Err(reason);
+            }
+            apply_named_flag(name, value, raw)
+                .ok_or_else(|| UsageReason::InvalidValue(name.to_string()))?;
+            Ok(i + 2)
+        }
+    }
+}
+
+fn diagnose_help(argv: &[String]) -> UsageReason {
+    let hc = count_flags(argv, is_help_flag);
+    if hc > 1 {
+        return UsageReason::DuplicateFlag("--help".to_string());
+    }
+    if let Some(v) = first_match(argv, is_version_flag) {
+        return UsageReason::FlagNotAllowed(v);
+    }
+    match diagnose_help_walk(argv, RawFlags::empty()) {
+        Err(reason) => reason,
+        Ok(pos) => {
+            let topic = if hc == 0 {
+                drop_help_command(&pos)
+            } else {
+                pos
+            };
+            diagnose_help_pos(&topic)
+        }
+    }
+}
+
+fn diagnose_version(argv: &[String]) -> UsageReason {
+    match argv {
+        [] => UsageReason::MissingCommand,
+        [tok, rest @ ..] if is_version_flag(tok) => match rest {
+            [] => UsageReason::MissingCommand,
+            [extra, ..] if is_help_flag(extra) => UsageReason::FlagNotAllowed(extra.clone()),
+            [extra, ..] if is_flag(extra) => {
+                let (name, _) = split_eq_flag(extra);
+                if is_known_flag(&name) {
+                    UsageReason::FlagNotAllowed(name)
+                } else {
+                    UsageReason::UnknownFlag(name)
+                }
+            }
+            [extra, ..] => UsageReason::UnexpectedArgument(extra.clone()),
+        },
+        [tok, ..] => UsageReason::UnexpectedArgument(tok.clone()),
+    }
+}
+
+fn help_requested(argv: &[String]) -> bool {
+    if count_flags(argv, is_help_flag) > 0 {
+        return true;
+    }
+    matches!(
+        take_global_tokens(argv).1.first().map(String::as_str),
+        Some("help")
+    )
+}
+
+fn diagnose_usage(argv: &[String]) -> UsageReason {
+    if help_requested(argv) {
+        return diagnose_help(argv);
+    }
+    if count_flags(argv, is_version_flag) > 0 || argv.iter().any(|t| t.starts_with("--version=")) {
+        return diagnose_version(argv);
+    }
+    let (lead, rest) = take_global_tokens(argv);
+    match diagnose_flags(&lead, RawFlags::empty()) {
+        Err(reason) => reason,
+        Ok(raw0) => diagnose_shape(&rest, raw0),
     }
 }

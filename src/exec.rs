@@ -5,7 +5,7 @@ use flygraph_core::{EventId, GraphStore, StoreError, Uuid};
 
 use crate::args::{
     CliCmd, EdgeDir, MISSING_DB, Parsed, USAGE_INVALID, USAGE_OVERFLOW, parse_args,
-    requested_format, resolve_expiry, resolve_now, resolve_target,
+    requested_format, resolve_expiry, resolve_now, resolve_target, usage_message,
 };
 use crate::format::{
     OutputFormat, VERSION_TEXT, help_text, render_claim_get, render_claim_history,
@@ -28,7 +28,7 @@ pub struct CliResult {
 
 pub fn run(argv: &[String], runtime: &Runtime) -> CliResult {
     match parse_args(argv) {
-        Err(()) => usage_invalid(requested_format(argv)),
+        Err(reason) => usage_reason(requested_format(argv), &reason),
         Ok(Parsed::Help(topic)) => ok(help_text(&topic)),
         Ok(Parsed::Version) => ok(VERSION_TEXT.to_string()),
         Ok(Parsed::Command(cmd)) => run_command(&cmd, runtime),
@@ -426,6 +426,10 @@ fn err(fmt: OutputFormat, code: i32, stderr: &str) -> CliResult {
         stdout: String::new(),
         stderr: terminate(render_error(fmt, code, stderr)),
     }
+}
+
+fn usage_reason(fmt: OutputFormat, reason: &crate::args::UsageReason) -> CliResult {
+    err(fmt, 2, &format!("USAGE: {}", usage_message(reason)))
 }
 
 fn usage_invalid(fmt: OutputFormat) -> CliResult {
