@@ -216,7 +216,7 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: gh release upload "$RELEASE_TAG" dist/* --clobber
   publish-crate:
-    needs: [verify, build]
+    needs: [verify, build, release]
     if: github.event_name == 'release' && github.event.release.prerelease == false
     runs-on: ubuntu-latest
     timeout-minutes: 15
