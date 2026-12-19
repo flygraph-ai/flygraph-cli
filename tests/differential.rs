@@ -87,6 +87,38 @@ fn lean_trace_missing_and_corrupt_stores() {
 }
 
 #[test]
+fn lean_trace_corrupt_message_with_separator_then_version() {
+    let outputs = run_ok(
+        &[StoreSetup::Corrupt("bad.db".into(), "---".into())],
+        &[
+            cmd(1, Some("bad.db"), &["store", "clock"]),
+            cmd(1, None, &["--version"]),
+        ],
+    );
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].exit_code, 6);
+    assert_eq!(outputs[0].stderr, "---");
+    assert_eq!(outputs[1].exit_code, 0);
+    assert_eq!(outputs[1].stdout, "flygraph-cli 0.1.0");
+}
+
+#[test]
+fn lean_trace_init_db_separator_then_version() {
+    let outputs = run_ok(
+        &[StoreSetup::Missing("---".into())],
+        &[
+            cmd(1, Some("---"), &["store", "init"]),
+            cmd(1, None, &["--version"]),
+        ],
+    );
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].exit_code, 0);
+    assert_eq!(outputs[0].stdout, "---");
+    assert_eq!(outputs[1].exit_code, 0);
+    assert_eq!(outputs[1].stdout, "flygraph-cli 0.1.0");
+}
+
+#[test]
 fn lean_trace_invalid_args() {
     let outputs = run_ok(
         &[],
@@ -137,6 +169,14 @@ fn store_setup() -> impl Strategy<Value = StoreSetup> {
     ]
 }
 
+fn disk_store_setup() -> impl Strategy<Value = StoreSetup> {
+    prop_oneof![
+        path_token().prop_map(StoreSetup::Missing),
+        (path_token(), token()).prop_map(|(path, msg)| StoreSetup::Corrupt(path, msg)),
+        path_token().prop_map(|path| StoreSetup::Init(path, 0)),
+    ]
+}
+
 fn cli_command() -> impl Strategy<Value = CliCommand> {
     (
         any::<i64>(),
@@ -182,7 +222,7 @@ proptest! {
     #[test]
     #[ignore = "enable once src/ implements CLI commands"]
     fn cli_matches_lean_trace(
-        setups in proptest::collection::vec(store_setup(), 0..4),
+        setups in proptest::collection::vec(disk_store_setup(), 0..4),
         commands in proptest::collection::vec(cli_command(), 1..6),
     ) {
         let lean = CliTraceClient::run(&setups, &commands);

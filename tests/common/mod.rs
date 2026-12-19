@@ -130,7 +130,11 @@ pub fn apply_setup_on_disk(root: &Path, setup: &StoreSetup) {
             }
             fs::write(&full, msg.as_bytes()).expect("write corrupt store");
         }
-        StoreSetup::Init(path, _) => {
+        StoreSetup::Init(path, now) => {
+            assert_eq!(
+                *now, 0,
+                "GraphStore::open initializes event_clock at 0, so disk Init requires now == 0"
+            );
             let full = resolve_under(root, path);
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent).expect("create init parent");
@@ -348,45 +352,70 @@ fn assert_success(output: &std::process::Output, what: &str) {
 }
 
 fn parse_trace_output(decoded: &str, expected: usize) -> Vec<CliTraceOutput> {
-    if decoded.is_empty() {
-        assert_eq!(expected, 0, "empty trace output with {expected} commands");
-        return Vec::new();
-    }
-    let steps: Vec<CliTraceOutput> = decoded.split("\n---\n").map(parse_step).collect();
-    assert_eq!(
-        steps.len(),
-        expected,
-        "trace step count mismatch: {decoded:?}"
-    );
-    steps
+    parse_steps(decoded, expected)
+        .unwrap_or_else(|| panic!("could not parse {expected} trace steps from {decoded:?}"))
 }
 
-fn parse_step(block: &str) -> CliTraceOutput {
-    let (code, rest) = block
-        .split_once('\n')
-        .unwrap_or_else(|| panic!("trace step missing newline: {block:?}"));
-    let exit_code: u8 = code
-        .parse()
-        .unwrap_or_else(|_| panic!("trace exit code: {code:?}"));
-    let (stdout, stderr) = split_streams(exit_code, rest);
-    CliTraceOutput {
+fn parse_steps(decoded: &str, expected: usize) -> Option<Vec<CliTraceOutput>> {
+    if expected == 0 {
+        return decoded.is_empty().then(Vec::new);
+    }
+    parse_steps_from(decoded, expected)
+}
+
+fn parse_steps_from(rest: &str, remaining: usize) -> Option<Vec<CliTraceOutput>> {
+    if remaining == 1 {
+        return try_parse_step(rest).map(|step| vec![step]);
+    }
+    next_step_split(rest, remaining)
+}
+
+fn next_step_split(rest: &str, remaining: usize) -> Option<Vec<CliTraceOutput>> {
+    let sep = "\n---\n";
+    let mut search_from = 0;
+    while let Some(rel) = rest[search_from..].find(sep) {
+        let at = search_from + rel;
+        if let Some(steps) = take_step_at(rest, at, sep.len(), remaining) {
+            return Some(steps);
+        }
+        search_from = at + 1;
+    }
+    None
+}
+
+fn take_step_at(
+    rest: &str,
+    at: usize,
+    sep_len: usize,
+    remaining: usize,
+) -> Option<Vec<CliTraceOutput>> {
+    let step = try_parse_step(&rest[..at])?;
+    let mut steps = vec![step];
+    steps.extend(parse_steps_from(&rest[at + sep_len..], remaining - 1)?);
+    Some(steps)
+}
+
+fn try_parse_step(block: &str) -> Option<CliTraceOutput> {
+    let (code, rest) = block.split_once('\n')?;
+    let exit_code: u8 = code.parse().ok()?;
+    if !matches!(exit_code, 0 | 2 | 3 | 4 | 5 | 6) {
+        return None;
+    }
+    let (stdout, stderr) = try_split_streams(exit_code, rest)?;
+    Some(CliTraceOutput {
         exit_code,
         stdout,
         stderr,
-    }
+    })
 }
 
-fn split_streams(exit_code: u8, rest: &str) -> (String, String) {
+fn try_split_streams(exit_code: u8, rest: &str) -> Option<(String, String)> {
     if exit_code == 0 {
-        let stdout = rest
-            .strip_suffix('\n')
-            .unwrap_or_else(|| panic!("success step missing stderr separator: {rest:?}"));
-        (stdout.to_string(), String::new())
+        let stdout = rest.strip_suffix('\n')?;
+        Some((stdout.to_string(), String::new()))
     } else {
-        let stderr = rest
-            .strip_prefix('\n')
-            .unwrap_or_else(|| panic!("error step missing stdout separator: {rest:?}"));
-        (String::new(), stderr.to_string())
+        let stderr = rest.strip_prefix('\n')?;
+        Some((String::new(), stderr.to_string()))
     }
 }
 
