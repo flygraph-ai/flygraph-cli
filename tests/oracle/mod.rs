@@ -1298,7 +1298,7 @@ fn set_claim_id(value: &str, raw: &mut RawFlags) -> Option<()> {
     if !is_uuid(value) {
         return None;
     }
-    raw.claim_id = set_once(&raw.claim_id, value.to_string())?;
+    raw.claim_id = set_once(&raw.claim_id, value.to_ascii_lowercase())?;
     Some(())
 }
 
@@ -1554,7 +1554,10 @@ fn parse_claim_retire(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
     if !is_uuid(cid) || !no_command_flags(raw) {
         return None;
     }
-    Some(CliCmd::ClaimRetire(cid.clone(), utility_of(raw)))
+    Some(CliCmd::ClaimRetire(
+        cid.to_ascii_lowercase(),
+        utility_of(raw),
+    ))
 }
 
 fn parse_claim_transfer(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
@@ -1566,7 +1569,7 @@ fn parse_claim_transfer(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
     }
     let exp = expiry_of(raw)?;
     Some(CliCmd::ClaimTransfer(
-        old.clone(),
+        old.to_ascii_lowercase(),
         holder.clone(),
         exp,
         raw.claim_id.clone(),
@@ -1779,14 +1782,14 @@ impl CliCmd {
                 nid.clone(),
                 holder.clone(),
                 expires_at,
-                cid.clone().unwrap_or_else(|| claim_id.to_string()),
+                cid.clone().unwrap_or_else(|| claim_id.to_ascii_lowercase()),
             )),
             Self::ClaimRetire(cid, _) => Some(WriteOp::RetireClaim(cid.clone())),
             Self::ClaimTransfer(old, holder, _, cid, _) => Some(WriteOp::TransferClaim(
                 old.clone(),
                 holder.clone(),
                 expires_at,
-                cid.clone().unwrap_or_else(|| claim_id.to_string()),
+                cid.clone().unwrap_or_else(|| claim_id.to_ascii_lowercase()),
             )),
             _ => None,
         }

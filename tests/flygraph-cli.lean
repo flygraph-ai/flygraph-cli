@@ -251,6 +251,12 @@ def CliCmd.isRead : CliCmd → Bool
   | .claimHistory _ _ => true
   | .eventList _ _ _ => true
 
+def lowerHexChar (c : Char) : Char :=
+  if 'A' ≤ c && c ≤ 'F' then Char.ofNat (c.toNat + 32) else c
+
+def normalizeUuid (s : String) : String :=
+  String.ofList (s.toList.map lowerHexChar)
+
 def CliCmd.writeOp (cmd : CliCmd) (claimId : ClaimId) (expiresAt : Timestamp) : Option WriteOp :=
   match cmd with
   | .vocabAdd k _ => some (.addKind k)
@@ -259,10 +265,10 @@ def CliCmd.writeOp (cmd : CliCmd) (claimId : ClaimId) (expiresAt : Timestamp) : 
   | .nodeRetire nid _ => some (.recordNode nid kRetired none)
   | .edgeRecord eid src dst k _ => some (.recordEdge eid src dst k)
   | .edgeRetire eid src dst _ => some (.recordEdge eid src dst kRetired)
-  | .claimAcquire nid holder _ cid _ => some (.acquireClaim nid holder expiresAt (cid.getD claimId))
+  | .claimAcquire nid holder _ cid _ => some (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid claimId)))
   | .claimRetire cid _ => some (.retireClaim cid)
   | .claimTransfer old holder _ cid _ =>
-      some (.transferClaim old holder expiresAt (cid.getD claimId))
+      some (.transferClaim old holder expiresAt (cid.getD (normalizeUuid claimId)))
   | _ => none
 
 inductive Parsed where
@@ -378,7 +384,7 @@ def parseFlagList : List String → RawFlags → Option RawFlags
     | "--claim-id", v :: more =>
       if !isUuid v then none
       else
-        match setOnce raw.claimId v with
+        match setOnce raw.claimId (normalizeUuid v) with
         | some claimId => parseFlagList more { raw with claimId := claimId }
         | none => none
     | "--after", v :: more =>
@@ -493,12 +499,12 @@ def parseClaim (action : String) (pos flags : List String) : Option CliCmd :=
         | none => none
       else none
     | "retire", [cid] =>
-      if isUuid cid && noCommandFlags raw then some (.claimRetire cid u) else none
+      if isUuid cid && noCommandFlags raw then some (.claimRetire (normalizeUuid cid) u) else none
     | "transfer", [oldCid, holder] =>
       if isUuid oldCid && raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
           raw.fromNode.isNone && raw.toNode.isNone && raw.after.isNone then
         match expiryOf raw with
-        | some exp => some (.claimTransfer oldCid holder exp raw.claimId u)
+        | some exp => some (.claimTransfer (normalizeUuid oldCid) holder exp raw.claimId u)
         | none => none
       else none
     | "list", [] =>
@@ -1044,7 +1050,7 @@ theorem execWrite_path_isolation (st : CliState) (target : String) (s : GraphSta
     | none =>
       simp [hexp]
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep]
       | ok pair =>
@@ -1057,7 +1063,7 @@ theorem execWrite_path_isolation (st : CliState) (target : String) (s : GraphSta
     | none =>
       simp [hexp]
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep]
       | ok pair =>
@@ -1145,7 +1151,7 @@ theorem execWrite_error_state (st : CliState) (path : String) (s : GraphState)
     | none =>
       simp [hexp]
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep]
       | ok pair =>
@@ -1155,7 +1161,7 @@ theorem execWrite_error_state (st : CliState) (path : String) (s : GraphState)
     | none =>
       simp [hexp]
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep]
       | ok pair =>
@@ -1606,7 +1612,7 @@ theorem execWrite_preserves_wf (st : CliState) (path : String) (s : GraphState)
     | none =>
       simpa [hexp] using hwf
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simpa [hexp, CliCmd.writeOp, hsstep] using hwf
       | ok pair =>
@@ -1620,7 +1626,7 @@ theorem execWrite_preserves_wf (st : CliState) (path : String) (s : GraphState)
     | none =>
       simpa [hexp] using hwf
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simpa [hexp, CliCmd.writeOp, hsstep] using hwf
       | ok pair =>
@@ -1891,7 +1897,7 @@ theorem execWrite_preserves_reachable (st : CliState) (path : String) (s : Graph
     | none =>
       simpa [hexp] using hr
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simpa [hexp, CliCmd.writeOp, hsstep] using hr
       | ok pair =>
@@ -1905,7 +1911,7 @@ theorem execWrite_preserves_reachable (st : CliState) (path : String) (s : Graph
     | none =>
       simpa [hexp] using hr
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simpa [hexp, CliCmd.writeOp, hsstep] using hr
       | ok pair =>
@@ -2178,7 +2184,7 @@ theorem execWrite_append_only (st : CliState) (path : String) (s : GraphState)
       simp [hexp, hslot, slotAppendOnly]
       exact isAppendOnly_refl s
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep, hslot, slotAppendOnly]
         exact isAppendOnly_refl s
@@ -2193,7 +2199,7 @@ theorem execWrite_append_only (st : CliState) (path : String) (s : GraphState)
       simp [hexp, hslot, slotAppendOnly]
       exact isAppendOnly_refl s
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [hexp, CliCmd.writeOp, hsstep, hslot, slotAppendOnly]
         exact isAppendOnly_refl s
@@ -2607,14 +2613,14 @@ theorem execWrite_delegates (st : CliState) (path : String) (s : GraphState)
     | none =>
       simp [execWrite, hexp, errOut] at hok
     | some expiresAt =>
-      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [execWrite, hexp, CliCmd.writeOp, hsstep, errOut] at hok
         cases e <;> simp [exitOfStoreError] at hok
       | ok pair =>
         cases pair with
         | mk eid s' =>
-          refine ⟨.acquireClaim nid holder expiresAt (cid.getD fresh), eid, s', ?_, hsstep, ?_⟩
+          refine ⟨.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid fresh)), eid, s', ?_, hsstep, ?_⟩
           · simp [CliCmd.writeOp, hexp]
           · simp [execWrite, hexp, CliCmd.writeOp, hsstep, lookup_put_same]
   | claimTransfer old holder exp cid u =>
@@ -2622,14 +2628,14 @@ theorem execWrite_delegates (st : CliState) (path : String) (s : GraphState)
     | none =>
       simp [execWrite, hexp, errOut] at hok
     | some expiresAt =>
-      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD fresh)) with
+      cases hsstep : step s now (.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh))) with
       | error e =>
         simp [execWrite, hexp, CliCmd.writeOp, hsstep, errOut] at hok
         cases e <;> simp [exitOfStoreError] at hok
       | ok pair =>
         cases pair with
         | mk eid s' =>
-          refine ⟨.transferClaim old holder expiresAt (cid.getD fresh), eid, s', ?_, hsstep, ?_⟩
+          refine ⟨.transferClaim old holder expiresAt (cid.getD (normalizeUuid fresh)), eid, s', ?_, hsstep, ?_⟩
           · simp [CliCmd.writeOp, hexp]
           · simp [execWrite, hexp, CliCmd.writeOp, hsstep, lookup_put_same]
 
@@ -3138,7 +3144,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         exact errOut_contract _ _ (by decide)
       | some expiresAt =>
         cases hsstep : step s (resolveNow env u)
-            (.acquireClaim nid holder expiresAt (cid.getD env.freshUuid)) with
+            (.acquireClaim nid holder expiresAt (cid.getD (normalizeUuid env.freshUuid))) with
         | error e =>
           simp [execWrite, hexp, CliCmd.writeOp, hsstep]
           have hne : exitOfStoreError e ≠ .ok := by
@@ -3164,7 +3170,7 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
         exact errOut_contract _ _ (by decide)
       | some expiresAt =>
         cases hsstep : step s (resolveNow env u)
-            (.transferClaim old holder expiresAt (cid.getD env.freshUuid)) with
+            (.transferClaim old holder expiresAt (cid.getD (normalizeUuid env.freshUuid))) with
         | error e =>
           simp [execWrite, hexp, CliCmd.writeOp, hsstep]
           have hne : exitOfStoreError e ≠ .ok := by

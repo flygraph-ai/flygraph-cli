@@ -534,6 +534,7 @@ fn oracle_lean_uuid_validation() {
                 &["claim", "acquire", "n1", "alice", "--ttl", "10"],
             ),
             cmd(6, Some("graph.db"), &["claim", "retire", UUID2]),
+            cmd(7, Some("graph.db"), &["claim", "history", "n1"]),
         ],
     );
     assert_uuid_outcomes(&outputs);
@@ -545,6 +546,12 @@ fn assert_uuid_outcomes(outputs: &[CliTraceOutput]) {
     assert_uuid_rejections(outputs);
     assert_eq!(outputs[10].exit_code, 0);
     assert_eq!(outputs[11].exit_code, 0);
+    assert!(
+        outputs[12]
+            .stdout
+            .contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    );
+    assert!(!outputs[12].stdout.contains(UUID_UPPER));
 }
 
 fn assert_uuid_rejections(outputs: &[CliTraceOutput]) {
