@@ -58,8 +58,18 @@ fn open_init(path: &str) -> Result<GraphStore, CliResult> {
 
 fn open_existing(path: &str) -> Result<GraphStore, CliResult> {
     match Path::new(path).try_exists() {
-        Ok(true) => GraphStore::open(path).map_err(store_fail),
+        Ok(true) => open_initialized(path),
         Ok(false) => Err(not_found()),
+        Err(error) => Err(storage_io(&error)),
+    }
+}
+
+fn open_initialized(path: &str) -> Result<GraphStore, CliResult> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => {
+            Err(err(6, "STORAGE: database file is empty"))
+        }
+        Ok(_) => GraphStore::open(path).map_err(store_fail),
         Err(error) => Err(storage_io(&error)),
     }
 }
