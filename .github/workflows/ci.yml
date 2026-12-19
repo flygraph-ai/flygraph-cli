@@ -11,18 +11,34 @@ permissions:
 jobs:
   comments:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Zero-comment check
         run: python3 .github/zero_comments.py
   rust:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.check_name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust: "1.89"
+            check_name: "rust (1.89)"
+          - os: ubuntu-latest
+            rust: stable
+            check_name: "rust (stable)"
+          - os: macos-latest
+            rust: stable
+            check_name: "rust (macos-latest, stable)"
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
         run: |
-          rustup toolchain install 1.89 --component rustfmt --component clippy
-          rustup default 1.89
+          rustup toolchain install "${{ matrix.rust }}" --component rustfmt --component clippy
+          rustup default "${{ matrix.rust }}"
           rustc --version
           cargo --version
       - name: Install Lean
@@ -42,6 +58,18 @@ jobs:
               ;;
           esac
           lean --version | grep -F "version 4.37.1"
+      - name: cargo check --locked
+        run: cargo check --locked
+      - name: cargo fmt --check
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: |
+          if [ "${{ matrix.rust }}" = "stable" ]; then
+            cargo clippy --locked --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+          else
+            cargo clippy --locked --all-targets -- -D warnings -W clippy::cognitive_complexity
+            cargo clippy --locked -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::cognitive_complexity
+          fi
       - name: cargo test --locked
         run: cargo test --locked
       - name: lean model
@@ -54,5 +82,12 @@ jobs:
               return 1
             fi
           }
-          cat tests/flygraph-core.lean tests/flygraph-cli.lean tests/flygraph-cli-trace.lean > /tmp/flygraph-cli-concat.lean
-          silent lean /tmp/flygraph-cli-concat.lean
+          silent sh -c 'cat tests/flygraph-core.lean tests/flygraph-cli.lean tests/flygraph-cli-trace.lean | lean --stdin'
+  supply-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
