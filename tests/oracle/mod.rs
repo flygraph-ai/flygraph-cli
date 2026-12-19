@@ -5,7 +5,7 @@ use crate::common::{CliCommand, CliTraceOutput, StoreSetup};
 const K_RETIRED: &str = "flygraph:retired";
 const K_LEASE: &str = "flygraph:lease";
 const RESERVED_PREFIX: &str = "flygraph:";
-const DEFAULT_DB_PATH: &str = "flygraph.db";
+const DEFAULT_DB_PATH: &str = ".flygraph/flygraph.db";
 const DEFAULT_LIMIT: u64 = 4294967295;
 const HELP_TEXT: &str = "flygraph-cli\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
 const VERSION_TEXT: &str = "flygraph-cli 0.1.0";

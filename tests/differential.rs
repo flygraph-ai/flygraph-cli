@@ -279,7 +279,7 @@ fn oracle_lean_db_resolution_and_store_init() {
         &[
             StoreSetup::Init("flag.db".into(), 3),
             StoreSetup::Init("env.db".into(), 4),
-            StoreSetup::Init("flygraph.db".into(), 5),
+            StoreSetup::Init(".flygraph/flygraph.db".into(), 5),
             StoreSetup::Missing("new.db".into()),
             StoreSetup::Corrupt("bad.db".into(), "STORAGE: corrupt".into()),
         ],
@@ -648,7 +648,7 @@ fn oracle_lean_quoting_escaping_and_delimiters() {
 fn token() -> impl Strategy<Value = String> {
     prop_oneof![
         Just(String::new()),
-        Just("flygraph.db".to_string()),
+        Just(".flygraph/flygraph.db".to_string()),
         Just("--help".to_string()),
         Just("--version".to_string()),
         Just("store".to_string()),
@@ -664,7 +664,7 @@ fn token() -> impl Strategy<Value = String> {
 
 fn path_token() -> impl Strategy<Value = String> {
     prop_oneof![
-        Just("flygraph.db".to_string()),
+        Just(".flygraph/flygraph.db".to_string()),
         Just("graph.db".to_string()),
         "[a-z]{1,8}\\.db",
     ]
@@ -703,7 +703,7 @@ fn cli_command() -> impl Strategy<Value = CliCommand> {
 
 fn shared_db_path() -> impl Strategy<Value = String> {
     prop_oneof![
-        Just("flygraph.db".to_string()),
+        Just(".flygraph/flygraph.db".to_string()),
         Just("graph.db".to_string()),
         Just("alt.db".to_string()),
     ]

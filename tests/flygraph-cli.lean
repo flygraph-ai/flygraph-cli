@@ -2,7 +2,7 @@ namespace FlygraphCliSpec
 
 open GraphStoreSpec
 
-def defaultDbPath : String := "flygraph.db"
+def defaultDbPath : String := ".flygraph/flygraph.db"
 
 def defaultLimit : Nat := 4294967295
 
