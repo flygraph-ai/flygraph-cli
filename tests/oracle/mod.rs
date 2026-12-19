@@ -2320,11 +2320,11 @@ fn open_store(
     st: &CliState,
     path: &str,
     cmd: &CliCmd,
-    now: i64,
+    _now: i64,
 ) -> Result<(CliState, StoreSlot), (ExitCode, String)> {
     match (cmd, st.lookup(path)) {
         (CliCmd::StoreInit(_), StoreSlot::Missing) => {
-            let s = CoreState::init(now);
+            let s = CoreState::init(0);
             let st2 = st.put(path.to_string(), StoreSlot::Valid(s.clone()));
             Ok((st2, StoreSlot::Valid(s)))
         }

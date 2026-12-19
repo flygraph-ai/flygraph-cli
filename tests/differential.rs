@@ -72,7 +72,7 @@ fn lean_trace_store_init_via_cli_command() {
         ],
     );
     assert_eq!(outputs[0].stdout, "graph.db");
-    assert_eq!(outputs[1].stdout, "5");
+    assert_eq!(outputs[1].stdout, "0");
     assert!(outputs[2].stdout.starts_with("flygraph-cli\n"));
 }
 

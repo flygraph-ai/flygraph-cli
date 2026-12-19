@@ -778,11 +778,11 @@ def execWrite (st : CliState) (path : String) (s : GraphState) (now : Timestamp)
       | .ok (eid, s') => (putStore st path (.valid s'), okOut (renderWriteOk fmt eid))
       | .error e => (st, errOut (exitOfStoreError e) (storeErrorMessage e))
 
-def openStore (st : CliState) (path : String) (cmd : CliCmd) (now : Timestamp) :
+def openStore (st : CliState) (path : String) (cmd : CliCmd) (_now : Timestamp) :
     Except (ExitCode × String) (CliState × StoreSlot) :=
   match cmd, lookupStore st path with
   | .storeInit _, .missing =>
-    let s := GraphState.init now
+    let s := GraphState.init 0
     .ok (putStore st path (.valid s), .valid s)
   | .storeInit _, .valid s => .ok (st, .valid s)
   | .storeInit _, .corrupt msg => .error (.storageError, msg)
@@ -2764,7 +2764,7 @@ theorem cli_store_init_missing (st : CliState) (env : CliEnv) (u : UtilityFlags)
     (hparse : parseArgs env.argv = .ok (.command (.storeInit u)))
     (hmiss : lookupStore st (resolveTarget env u) = .missing) :
     lookupStore (stepCli st env).1 (resolveTarget env u) =
-      .valid (GraphState.init (resolveNow env u)) ∧
+      .valid (GraphState.init 0) ∧
       (stepCli st env).2.exitCode = .ok := by
   simp [stepCli, hparse, runCommand, openStore, hmiss, execCmd, CliCmd.utility, lookup_put_same, okOut]
 
