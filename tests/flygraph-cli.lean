@@ -394,7 +394,7 @@ def parseFlagList : List String → RawFlags → Option RawFlags
     | _, _ => none
 
 def utilityOf (raw : RawFlags) : UtilityFlags :=
-  { db := raw.db, now := raw.now, format := raw.format.getD .text }
+  { db := raw.db, now := raw.now, format := raw.format.getD .json }
 
 def noCommandFlags (raw : RawFlags) : Bool :=
   raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
@@ -668,7 +668,7 @@ def formatLines (fmt : OutputFormat) (text : List String) (json : List String) :
 
 def helpText : String :=
   joinLines
-    [ "flygraph-cli"
+    [ "flygraph"
     , "init"
     , "store init|clock"
     , "vocab list|add|retire"
@@ -679,7 +679,7 @@ def helpText : String :=
     , "--db --now --format --help --version" ]
 
 def versionText : String :=
-  "flygraph-cli 0.1.0"
+  "flygraph 0.1.0"
 
 def renderWriteOk (fmt : OutputFormat) (eid : EventId) : String :=
   match fmt with

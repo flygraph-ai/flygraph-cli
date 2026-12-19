@@ -51,14 +51,14 @@ fn lean_trace_init_and_command_sequence() {
         ],
     );
     assert_eq!(outputs[0].exit_code, 0);
-    assert_eq!(outputs[0].stdout, "7");
+    assert_eq!(outputs[0].stdout, "{\"last_recorded_at\":7}");
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, "2");
+    assert_eq!(outputs[1].stdout, "{\"event_id\":2}");
     assert_eq!(outputs[2].exit_code, 0);
-    assert_eq!(outputs[2].stdout, "3");
+    assert_eq!(outputs[2].stdout, "{\"event_id\":3}");
     assert_eq!(outputs[3].exit_code, 0);
     assert!(outputs[3].stdout.contains("n1"));
-    assert_eq!(outputs[4].stdout, "flygraph-cli 0.1.0");
+    assert_eq!(outputs[4].stdout, "flygraph 0.1.0");
 }
 
 #[test]
@@ -71,9 +71,9 @@ fn lean_trace_store_init_via_cli_command() {
             cmd(5, None, &["--help"]),
         ],
     );
-    assert_eq!(outputs[0].stdout, "graph.db");
-    assert_eq!(outputs[1].stdout, "0");
-    assert!(outputs[2].stdout.starts_with("flygraph-cli\n"));
+    assert_eq!(outputs[0].stdout, "{\"path\":\"graph.db\"}");
+    assert_eq!(outputs[1].stdout, "{\"last_recorded_at\":0}");
+    assert!(outputs[2].stdout.starts_with("flygraph\n"));
     assert!(outputs[2].stdout.contains("\ninit\n"));
 }
 
@@ -93,9 +93,9 @@ fn oracle_lean_top_level_init_alias() {
     );
     assert_eq!(store_init, top_init);
     assert_eq!(top_init[0].exit_code, 0);
-    assert_eq!(top_init[0].stdout, ".flygraph/flygraph.db");
+    assert_eq!(top_init[0].stdout, "{\"path\":\".flygraph/flygraph.db\"}");
     assert_eq!(top_init[1].exit_code, 0);
-    assert_eq!(top_init[1].stdout, "0");
+    assert_eq!(top_init[1].stdout, "{\"last_recorded_at\":0}");
 
     let flagged_store = assert_oracle_lean(
         &[StoreSetup::Missing("alias.db".into())],
@@ -123,7 +123,7 @@ fn oracle_lean_top_level_init_alias() {
     );
     assert_eq!(flagged_store, flagged_init);
     assert_eq!(flagged_init[0].exit_code, 0);
-    assert_eq!(flagged_init[1].stdout, "0");
+    assert_eq!(flagged_init[1].stdout, "{\"last_recorded_at\":0}");
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn lean_trace_corrupt_message_with_separator_then_version() {
     assert_eq!(outputs[0].exit_code, 6);
     assert_eq!(outputs[0].stderr, "---");
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, "flygraph-cli 0.1.0");
+    assert_eq!(outputs[1].stdout, "flygraph 0.1.0");
 }
 
 #[test]
@@ -176,9 +176,9 @@ fn lean_trace_init_db_separator_then_version() {
     );
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].exit_code, 0);
-    assert_eq!(outputs[0].stdout, "---");
+    assert_eq!(outputs[0].stdout, "{\"path\":\"---\"}");
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, "flygraph-cli 0.1.0");
+    assert_eq!(outputs[1].stdout, "flygraph 0.1.0");
 }
 
 #[test]
@@ -315,12 +315,16 @@ fn collect_exit_codes(outputs: &[CliTraceOutput]) -> Vec<u8> {
 #[test]
 fn oracle_lean_full_lifecycle_text_and_json() {
     let setups = lifecycle_setups();
-    let text = lifecycle_text_commands();
+    let commands = lifecycle_text_commands();
+    let default_out = assert_oracle_lean(&setups, &commands);
+    assert_eq!(collect_exit_codes(&default_out), vec![0, 2, 3, 4, 5, 6]);
+    let text = with_format(&commands, "text");
     let text_out = assert_oracle_lean(&setups, &text);
     assert_eq!(collect_exit_codes(&text_out), vec![0, 2, 3, 4, 5, 6]);
-    let json = with_format(&text, "json");
+    let json = with_format(&commands, "json");
     let json_out = assert_oracle_lean(&setups, &json);
     assert_eq!(collect_exit_codes(&json_out), vec![0, 2, 3, 4, 5, 6]);
+    assert_eq!(default_out, json_out);
 }
 
 #[test]
@@ -350,18 +354,18 @@ fn oracle_lean_db_resolution_and_store_init() {
 }
 
 fn assert_db_resolution(outputs: &[CliTraceOutput]) {
-    assert_eq!(outputs[0].stdout, "3");
-    assert_eq!(outputs[1].stdout, "4");
-    assert_eq!(outputs[2].stdout, "5");
+    assert_eq!(outputs[0].stdout, "{\"last_recorded_at\":3}");
+    assert_eq!(outputs[1].stdout, "{\"last_recorded_at\":4}");
+    assert_eq!(outputs[2].stdout, "{\"last_recorded_at\":5}");
     assert_eq!(outputs[3].exit_code, 2);
     assert_eq!(outputs[4].exit_code, 2);
     assert_store_init_slots(outputs);
 }
 
 fn assert_store_init_slots(outputs: &[CliTraceOutput]) {
-    assert_eq!(outputs[5].stdout, "new.db");
-    assert_eq!(outputs[6].stdout, "new.db");
-    assert_eq!(outputs[7].stdout, "flag.db");
+    assert_eq!(outputs[5].stdout, "{\"path\":\"new.db\"}");
+    assert_eq!(outputs[6].stdout, "{\"path\":\"new.db\"}");
+    assert_eq!(outputs[7].stdout, "{\"path\":\"flag.db\"}");
     assert_eq!(outputs[8].exit_code, 6);
     assert_eq!(outputs[9].exit_code, 3);
 }
@@ -440,7 +444,7 @@ fn oracle_lean_timestamp_and_i64_boundaries() {
 
 fn assert_timestamp_bounds(outputs: &[CliTraceOutput]) {
     assert_eq!(outputs[0].exit_code, 0);
-    assert_eq!(outputs[0].stdout, "0");
+    assert_eq!(outputs[0].stdout, "{\"last_recorded_at\":0}");
     assert_eq!(outputs[3].exit_code, 2);
     assert_eq!(outputs[4].exit_code, 2);
     assert_eq!(outputs[7].exit_code, 2);
@@ -698,22 +702,31 @@ fn oracle_lean_quoting_escaping_and_delimiters() {
                 Some("graph.db"),
                 &["node", "record", "n1", "node", "--value", value],
             ),
-            cmd(3, Some("graph.db"), &["node", "get", "n1"]),
             cmd(
-                4,
+                3,
+                Some("graph.db"),
+                &["node", "get", "n1", "--format", "text"],
+            ),
+            cmd(4, Some("graph.db"), &["node", "get", "n1"]),
+            cmd(
+                5,
                 Some("graph.db"),
                 &["node", "get", "n1", "--format", "json"],
             ),
-            cmd(5, Some("graph.db"), &["event", "list"]),
-            cmd(6, Some("graph.db"), &["event", "list", "--format", "json"]),
+            cmd(6, Some("graph.db"), &["event", "list", "--format", "text"]),
+            cmd(7, Some("graph.db"), &["event", "list"]),
+            cmd(8, Some("graph.db"), &["event", "list", "--format", "json"]),
         ],
     );
     assert_eq!(outputs[2].exit_code, 0);
     assert!(outputs[2].stdout.contains(value));
     assert_eq!(outputs[3].exit_code, 0);
+    assert_eq!(outputs[3].stdout, outputs[4].stdout);
     assert!(outputs[3].stdout.contains("\\n"));
     assert!(outputs[3].stdout.contains("\\u0001"));
     assert_eq!(outputs[5].exit_code, 0);
+    assert_eq!(outputs[6].exit_code, 0);
+    assert_eq!(outputs[6].stdout, outputs[7].stdout);
 }
 
 fn token() -> impl Strategy<Value = String> {
@@ -1230,7 +1243,7 @@ proptest! {
         prop_assert_eq!(&lean_store, &lean_init);
         prop_assert_eq!(oracle::run_trace(&setups, &store_cmds), lean_store);
         prop_assert_eq!(oracle::run_trace(&setups, &init_cmds), lean_init.clone());
-        prop_assert_eq!(lean_init[1].stdout.as_str(), "0");
+        prop_assert_eq!(lean_init[1].stdout.as_str(), "{\"last_recorded_at\":0}");
     }
 
     #[test]

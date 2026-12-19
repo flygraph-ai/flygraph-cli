@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 
+[[bin]]
+name = "flygraph"
+path = "src/main.rs"
+
 [dependencies]
 flygraph-core = "1.0.0"
 

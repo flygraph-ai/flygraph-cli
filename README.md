@@ -1,6 +1,6 @@
 # flygraph-cli
 
-`flygraph-cli` is the command-line interface for `flygraph-core`.
+`flygraph` is the command-line interface for `flygraph-core`.
 
 Build the program:
 
@@ -14,7 +14,7 @@ Install the program:
 cargo install --path .
 ```
 
-The binary name is `flygraph-cli`.
+The binary name is `flygraph`.
 
 Run `flygraph-cli --help` to print the command list.
 
