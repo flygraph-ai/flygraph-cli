@@ -6,6 +6,7 @@ use common::{
     assert_well_formed, run_cli_bin,
 };
 use proptest::prelude::*;
+use proptest::strategy::BoxedStrategy;
 
 const UUID: &str = "00000000-0000-0000-0000-000000000001";
 const UUID2: &str = "00000000-0000-0000-0000-000000000002";
@@ -745,6 +746,7 @@ fn structured_setup() -> impl Strategy<Value = StoreSetup> {
             .prop_map(|(path, msg)| StoreSetup::Corrupt(path, msg)),
         (shared_db_path(), -2i64..12).prop_map(|(path, now)| StoreSetup::Init(path, now)),
     ]
+    .boxed()
 }
 
 fn corrupt_message() -> impl Strategy<Value = String> {
@@ -761,6 +763,7 @@ fn maybe_format(argv: Vec<String>) -> impl Strategy<Value = Vec<String>> {
         Just(with_flag(argv.clone(), "--format", "text")),
         Just(with_flag(argv, "--format", "json")),
     ]
+    .boxed()
 }
 
 fn with_flag(mut argv: Vec<String>, flag: &str, value: &str) -> Vec<String> {
@@ -769,7 +772,7 @@ fn with_flag(mut argv: Vec<String>, flag: &str, value: &str) -> Vec<String> {
     argv
 }
 
-fn structured_argv() -> impl Strategy<Value = Vec<String>> {
+fn structured_argv() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
         Just(vec!["--help".to_string()]),
         Just(vec!["--version".to_string()]),
@@ -780,9 +783,10 @@ fn structured_argv() -> impl Strategy<Value = Vec<String>> {
         structured_claim_argv(),
         structured_event_argv(),
     ]
+    .boxed()
 }
 
-fn structured_store_argv() -> impl Strategy<Value = Vec<String>> {
+fn structured_store_argv() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
         Just(vec!["store".to_string(), "init".to_string()]),
         Just(vec!["store".to_string(), "clock".to_string()]),
@@ -794,18 +798,20 @@ fn structured_store_argv() -> impl Strategy<Value = Vec<String>> {
         ]),
     ]
     .prop_flat_map(maybe_format)
+    .boxed()
 }
 
-fn structured_vocab_argv() -> impl Strategy<Value = Vec<String>> {
+fn structured_vocab_argv() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
         Just(vec!["vocab".to_string(), "list".to_string()]),
         shared_kind().prop_map(|k| vec!["vocab".to_string(), "add".to_string(), k]),
         shared_kind().prop_map(|k| vec!["vocab".to_string(), "retire".to_string(), k]),
     ]
     .prop_flat_map(maybe_format)
+    .boxed()
 }
 
-fn structured_node_argv() -> impl Strategy<Value = Vec<String>> {
+fn structured_node_argv() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
         (shared_node(), shared_kind())
             .prop_map(|(n, k)| { vec!["node".to_string(), "record".to_string(), n, k,] }),
@@ -830,6 +836,14 @@ fn structured_node_argv() -> impl Strategy<Value = Vec<String>> {
                 k,
             ]
         }),
+        shared_kind().prop_map(|k| {
+            vec![
+                "node".to_string(),
+                "list".to_string(),
+                "--none-of".to_string(),
+                k,
+            ]
+        }),
         Just(vec!["node".to_string(), "unclaimed".to_string()]),
         shared_node().prop_map(|n| vec!["node".to_string(), "history".to_string(), n]),
         Just(vec![
@@ -840,9 +854,10 @@ fn structured_node_argv() -> impl Strategy<Value = Vec<String>> {
         ]),
     ]
     .prop_flat_map(maybe_format)
+    .boxed()
 }
 
-fn structured_edge_argv() -> impl Strategy<Value = Vec<String>> {
+fn structured_edge_argv() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
         (shared_edge(), shared_node(), shared_node(), shared_kind()).prop_map(|(e, s, d, k)| {
             vec!["edge".to_string(), "record".to_string(), e, s, d, k]
@@ -869,9 +884,10 @@ fn structured_edge_argv() -> impl Strategy<Value = Vec<String>> {
         }),
     ]
     .prop_flat_map(maybe_format)
+    .boxed()
 }
 
-fn structured_claim_argv() -> impl Strategy<Value = Vec<String>> {
+fn structured_claim_argv() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
         (shared_node(), shared_holder()).prop_map(|(n, h)| {
             vec![
@@ -911,9 +927,10 @@ fn structured_claim_argv() -> impl Strategy<Value = Vec<String>> {
         shared_node().prop_map(|n| vec!["claim".to_string(), "history".to_string(), n]),
     ]
     .prop_flat_map(maybe_format)
+    .boxed()
 }
 
-fn structured_event_argv() -> impl Strategy<Value = Vec<String>> {
+fn structured_event_argv() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
         Just(vec!["event".to_string(), "list".to_string()]),
         Just(vec![
@@ -932,9 +949,10 @@ fn structured_event_argv() -> impl Strategy<Value = Vec<String>> {
         ]),
     ]
     .prop_flat_map(maybe_format)
+    .boxed()
 }
 
-fn structured_command() -> impl Strategy<Value = CliCommand> {
+fn structured_command() -> BoxedStrategy<CliCommand> {
     (
         -2i64..16,
         shared_uuid(),
@@ -947,6 +965,7 @@ fn structured_command() -> impl Strategy<Value = CliCommand> {
             env_db,
             argv,
         })
+        .boxed()
 }
 
 fn adversarial_token() -> impl Strategy<Value = String> {
@@ -980,7 +999,7 @@ fn adversarial_token() -> impl Strategy<Value = String> {
     ]
 }
 
-fn adversarial_command() -> impl Strategy<Value = CliCommand> {
+fn adversarial_command() -> BoxedStrategy<CliCommand> {
     (
         any::<i64>(),
         adversarial_token(),
@@ -993,6 +1012,7 @@ fn adversarial_command() -> impl Strategy<Value = CliCommand> {
             env_db,
             argv,
         })
+        .boxed()
 }
 
 proptest! {
