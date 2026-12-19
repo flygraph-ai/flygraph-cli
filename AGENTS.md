@@ -14,7 +14,7 @@ Keep the layout flat (max 2 directory levels; **no** `utils.rs`, `helpers.rs`, o
 
 | Step | Path | Responsibility |
 |---|---|---|
-| **0** | `tests/flygraph-core.lean`, `tests/flygraph-cli.lean`, then `tests/oracle/mod.rs` | Always proofs first. Before any other work, suggest to the owner the definitions and lemmas the change needs; once the files are unlocked, state and prove them in the model, bring the oracle up to the model, and compare the two |
+| **0** | `tests/flygraph-core.lean`, `tests/flygraph-cli.lean`, `tests/flygraph-cli-trace.lean`, then `tests/oracle/mod.rs` | Always proofs first. Before any other work, suggest to the owner the definitions and lemmas the change needs; once the files are unlocked, state and prove them in the model, bring the oracle up to the model, and compare the two |
 | **1** | `src/main.rs`, `src/args.rs`, `src/exec.rs`, `src/format.rs` | The CLI binary over the public `flygraph_core` API. `GraphStore` is the only write boundary |
 | **2** | `tests/` | Differential tests against the Lean trace, separate CLI `proptest!`s, and real-filesystem tests |
 
