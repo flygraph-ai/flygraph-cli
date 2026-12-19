@@ -3,7 +3,13 @@ name = "flygraph-cli"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+description = "Command-line interface for flygraph-core"
 license = "MIT"
+repository = "https://github.com/flygraph-ai/flygraph-cli"
+homepage = "https://github.com/flygraph-ai/flygraph-cli"
+readme = "README.md"
+keywords = ["graph", "sqlite", "cli", "event-sourcing"]
+categories = ["command-line-utilities", "database"]
 
 [[bin]]
 name = "flygraph"
