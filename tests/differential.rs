@@ -1,4 +1,5 @@
 mod common;
+mod oracle;
 
 use common::{
     CliCommand, CliTraceClient, CliTraceOutput, StoreSetup, TempDir, apply_setup_on_disk,
@@ -7,11 +8,17 @@ use common::{
 use proptest::prelude::*;
 
 const UUID: &str = "00000000-0000-0000-0000-000000000001";
+const UUID2: &str = "00000000-0000-0000-0000-000000000002";
+const UUID_UPPER: &str = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
 
 fn cmd(clock: i64, env_db: Option<&str>, argv: &[&str]) -> CliCommand {
+    cmd_uuid(clock, UUID, env_db, argv)
+}
+
+fn cmd_uuid(clock: i64, uuid: &str, env_db: Option<&str>, argv: &[&str]) -> CliCommand {
     CliCommand {
         clock,
-        uuid: UUID.to_string(),
+        uuid: uuid.to_string(),
         env_db: env_db.map(str::to_string),
         argv: argv.iter().map(|arg| (*arg).to_string()).collect(),
     }
@@ -19,10 +26,15 @@ fn cmd(clock: i64, env_db: Option<&str>, argv: &[&str]) -> CliCommand {
 
 fn run_ok(setups: &[StoreSetup], commands: &[CliCommand]) -> Vec<CliTraceOutput> {
     let outputs = CliTraceClient::run(setups, commands);
+    assert_eq!(oracle::run_trace(setups, commands), outputs);
     for output in &outputs {
         assert_well_formed(output);
     }
     outputs
+}
+
+fn assert_oracle_lean(setups: &[StoreSetup], commands: &[CliCommand]) -> Vec<CliTraceOutput> {
+    run_ok(setups, commands)
 }
 
 #[test]
@@ -136,6 +148,495 @@ fn lean_trace_invalid_args() {
     }
 }
 
+fn lifecycle_text_commands() -> Vec<CliCommand> {
+    vec![
+        cmd(1, Some("graph.db"), &["store", "clock"]),
+        cmd(1, Some("graph.db"), &["store", "init"]),
+        cmd(2, Some("graph.db"), &["store", "clock"]),
+        cmd(3, Some("graph.db"), &["vocab", "add", "node"]),
+        cmd(4, Some("graph.db"), &["vocab", "add", "link"]),
+        cmd(5, Some("graph.db"), &["vocab", "list"]),
+        cmd(6, Some("graph.db"), &["node", "record", "n1", "node"]),
+        cmd(7, Some("graph.db"), &["node", "record", "n2", "node"]),
+        cmd(8, Some("graph.db"), &["node", "get", "n1"]),
+        cmd(9, Some("graph.db"), &["node", "list"]),
+        cmd(10, Some("graph.db"), &["node", "unclaimed"]),
+        cmd(11, Some("graph.db"), &["node", "history", "n1"]),
+        cmd(
+            12,
+            Some("graph.db"),
+            &["edge", "record", "e1", "n1", "n2", "link"],
+        ),
+        cmd(13, Some("graph.db"), &["edge", "get", "e1"]),
+        cmd(14, Some("graph.db"), &["edge", "list"]),
+        cmd(15, Some("graph.db"), &["edge", "list", "--from", "n1"]),
+        cmd(16, Some("graph.db"), &["edge", "list", "--to", "n2"]),
+        cmd_uuid(
+            17,
+            UUID,
+            Some("graph.db"),
+            &[
+                "claim",
+                "acquire",
+                "n1",
+                "alice",
+                "--ttl",
+                "20",
+                "--claim-id",
+                UUID,
+            ],
+        ),
+        cmd(18, Some("graph.db"), &["claim", "list"]),
+        cmd(19, Some("graph.db"), &["claim", "get", "n1"]),
+        cmd(20, Some("graph.db"), &["claim", "history", "n1"]),
+        cmd(21, Some("graph.db"), &["event", "list"]),
+        cmd(
+            22,
+            Some("graph.db"),
+            &["event", "list", "--after", "1", "--limit", "2"],
+        ),
+        cmd_uuid(
+            23,
+            UUID2,
+            Some("graph.db"),
+            &["claim", "transfer", UUID, "bob", "--ttl", "20"],
+        ),
+        cmd(24, Some("graph.db"), &["claim", "retire", UUID2]),
+        cmd(25, Some("graph.db"), &["edge", "retire", "e1", "n1", "n2"]),
+        cmd(26, Some("graph.db"), &["node", "retire", "n2"]),
+        cmd(27, Some("graph.db"), &["vocab", "retire", "link"]),
+        cmd(28, None, &["--help"]),
+        cmd(29, None, &["--version"]),
+        cmd(30, Some("graph.db"), &["nope"]),
+        cmd(31, Some("missing.db"), &["store", "clock"]),
+        cmd_uuid(
+            32,
+            "00000000-0000-0000-0000-000000000003",
+            Some("graph.db"),
+            &["claim", "acquire", "n1", "alice", "--ttl", "5"],
+        ),
+        cmd_uuid(
+            33,
+            "00000000-0000-0000-0000-000000000004",
+            Some("graph.db"),
+            &["claim", "acquire", "n1", "bob", "--ttl", "5"],
+        ),
+        cmd(34, Some("graph.db"), &["vocab", "add", "flygraph:bad"]),
+        cmd(35, Some("bad.db"), &["store", "clock"]),
+    ]
+}
+
+fn with_format(commands: &[CliCommand], format: &str) -> Vec<CliCommand> {
+    commands
+        .iter()
+        .map(|command| format_command(command, format))
+        .collect()
+}
+
+fn format_command(command: &CliCommand, format: &str) -> CliCommand {
+    let mut next = command.clone();
+    if next.argv.first().map(String::as_str) == Some("--help")
+        || next.argv.first().map(String::as_str) == Some("--version")
+        || next.argv.first().map(String::as_str) == Some("nope")
+    {
+        return next;
+    }
+    next.argv.push("--format".to_string());
+    next.argv.push(format.to_string());
+    next
+}
+
+fn lifecycle_setups() -> Vec<StoreSetup> {
+    vec![
+        StoreSetup::Missing("graph.db".into()),
+        StoreSetup::Missing("missing.db".into()),
+        StoreSetup::Corrupt("bad.db".into(), "STORAGE: corrupt".into()),
+    ]
+}
+
+fn collect_exit_codes(outputs: &[CliTraceOutput]) -> Vec<u8> {
+    let mut codes: Vec<u8> = outputs.iter().map(|o| o.exit_code).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes
+}
+
+#[test]
+fn oracle_lean_full_lifecycle_text_and_json() {
+    let setups = lifecycle_setups();
+    let text = lifecycle_text_commands();
+    let text_out = assert_oracle_lean(&setups, &text);
+    assert_eq!(collect_exit_codes(&text_out), vec![0, 2, 3, 4, 5, 6]);
+    let json = with_format(&text, "json");
+    let json_out = assert_oracle_lean(&setups, &json);
+    assert_eq!(collect_exit_codes(&json_out), vec![0, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn oracle_lean_db_resolution_and_store_init() {
+    let outputs = assert_oracle_lean(
+        &[
+            StoreSetup::Init("flag.db".into(), 3),
+            StoreSetup::Init("env.db".into(), 4),
+            StoreSetup::Init("flygraph.db".into(), 5),
+            StoreSetup::Missing("new.db".into()),
+            StoreSetup::Corrupt("bad.db".into(), "STORAGE: corrupt".into()),
+        ],
+        &[
+            cmd(9, Some("env.db"), &["store", "clock", "--db", "flag.db"]),
+            cmd(9, Some("env.db"), &["store", "clock"]),
+            cmd(9, None, &["store", "clock"]),
+            cmd(9, None, &["store", "clock", "--db", ""]),
+            cmd(9, None, &["store", "clock", "--db", "--foo"]),
+            cmd(1, Some("new.db"), &["store", "init"]),
+            cmd(1, Some("new.db"), &["store", "init"]),
+            cmd(1, Some("flag.db"), &["store", "init"]),
+            cmd(1, Some("bad.db"), &["store", "init"]),
+            cmd(1, Some("missing-other.db"), &["vocab", "list"]),
+        ],
+    );
+    assert_db_resolution(&outputs);
+}
+
+fn assert_db_resolution(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[0].stdout, "3");
+    assert_eq!(outputs[1].stdout, "4");
+    assert_eq!(outputs[2].stdout, "5");
+    assert_eq!(outputs[3].exit_code, 2);
+    assert_eq!(outputs[4].exit_code, 2);
+    assert_store_init_slots(outputs);
+}
+
+fn assert_store_init_slots(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[5].stdout, "new.db");
+    assert_eq!(outputs[6].stdout, "new.db");
+    assert_eq!(outputs[7].stdout, "flag.db");
+    assert_eq!(outputs[8].exit_code, 6);
+    assert_eq!(outputs[9].exit_code, 3);
+}
+
+#[test]
+fn oracle_lean_timestamp_and_i64_boundaries() {
+    let outputs = assert_oracle_lean(
+        &[StoreSetup::Init("graph.db".into(), 0)],
+        &[
+            cmd(1, Some("graph.db"), &["store", "clock", "--now", "1_0"]),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["store", "clock", "--now", "-9223372036854775808"],
+            ),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["store", "clock", "--now", "9223372036854775807"],
+            ),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["store", "clock", "--now", "9223372036854775808"],
+            ),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["store", "clock", "--now", "-9223372036854775809"],
+            ),
+            cmd(1, Some("graph.db"), &["vocab", "add", "node"]),
+            cmd(1, Some("graph.db"), &["node", "record", "n1", "node"]),
+            cmd(
+                i64::MAX,
+                Some("graph.db"),
+                &["claim", "acquire", "n1", "alice", "--ttl", "1"],
+            ),
+            cmd(
+                2,
+                Some("graph.db"),
+                &["claim", "acquire", "n1", "alice", "--ttl", "0"],
+            ),
+            cmd(
+                2,
+                Some("graph.db"),
+                &["claim", "acquire", "n1", "alice", "--ttl", "-1"],
+            ),
+            cmd(
+                2,
+                Some("graph.db"),
+                &["claim", "acquire", "n1", "alice", "--expires-at", "2"],
+            ),
+            cmd(
+                2,
+                Some("graph.db"),
+                &[
+                    "claim",
+                    "acquire",
+                    "n1",
+                    "alice",
+                    "--expires-at",
+                    "10",
+                    "--ttl",
+                    "1",
+                ],
+            ),
+            cmd(
+                2,
+                Some("graph.db"),
+                &["claim", "acquire", "n1", "alice", "--expires-at", "10"],
+            ),
+        ],
+    );
+    assert_timestamp_bounds(&outputs);
+}
+
+fn assert_timestamp_bounds(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[0].exit_code, 0);
+    assert_eq!(outputs[0].stdout, "0");
+    assert_eq!(outputs[3].exit_code, 2);
+    assert_eq!(outputs[4].exit_code, 2);
+    assert_eq!(outputs[7].exit_code, 2);
+    assert_eq!(outputs[7].stderr, "USAGE: now + ttl overflow");
+    assert_expiry_failures(outputs);
+}
+
+fn assert_expiry_failures(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[8].exit_code, 5);
+    assert_eq!(outputs[9].exit_code, 5);
+    assert_eq!(outputs[10].exit_code, 5);
+    assert_eq!(outputs[11].exit_code, 2);
+    assert_eq!(outputs[12].exit_code, 0);
+}
+
+#[test]
+fn oracle_lean_limit_and_after_bounds() {
+    let outputs = assert_oracle_lean(
+        &[StoreSetup::Init("graph.db".into(), 0)],
+        &[
+            cmd(1, Some("graph.db"), &["node", "list", "--limit", "0"]),
+            cmd(1, Some("graph.db"), &["node", "list", "--limit", "1"]),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["node", "list", "--limit", "4294967295"],
+            ),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["node", "list", "--limit", "4294967296"],
+            ),
+            cmd(1, Some("graph.db"), &["node", "list", "--limit", "-1"]),
+            cmd(1, Some("graph.db"), &["event", "list", "--after", "0"]),
+            cmd(
+                1,
+                Some("graph.db"),
+                &["event", "list", "--after", "9223372036854775807"],
+            ),
+            cmd(1, Some("graph.db"), &["event", "list", "--after", "-1"]),
+        ],
+    );
+    assert_eq!(outputs[0].exit_code, 0);
+    assert_eq!(outputs[1].exit_code, 0);
+    assert_eq!(outputs[2].exit_code, 0);
+    assert_eq!(outputs[3].exit_code, 2);
+    assert_eq!(outputs[4].exit_code, 2);
+    assert_eq!(outputs[5].exit_code, 0);
+    assert_eq!(outputs[6].exit_code, 0);
+    assert_eq!(outputs[7].exit_code, 2);
+}
+
+#[test]
+fn oracle_lean_uuid_validation() {
+    let outputs = assert_oracle_lean(
+        &[StoreSetup::Init("graph.db".into(), 0)],
+        &[
+            cmd(1, Some("graph.db"), &["vocab", "add", "node"]),
+            cmd(1, Some("graph.db"), &["node", "record", "n1", "node"]),
+            cmd(
+                2,
+                Some("graph.db"),
+                &[
+                    "claim",
+                    "acquire",
+                    "n1",
+                    "alice",
+                    "--ttl",
+                    "10",
+                    "--claim-id",
+                    UUID_UPPER,
+                ],
+            ),
+            cmd(3, Some("graph.db"), &["claim", "retire", UUID_UPPER]),
+            cmd(
+                4,
+                Some("graph.db"),
+                &[
+                    "claim",
+                    "acquire",
+                    "n1",
+                    "alice",
+                    "--ttl",
+                    "10",
+                    "--claim-id",
+                    "00000000-0000-0000-0000-00000000000",
+                ],
+            ),
+            cmd(
+                4,
+                Some("graph.db"),
+                &[
+                    "claim",
+                    "acquire",
+                    "n1",
+                    "alice",
+                    "--ttl",
+                    "10",
+                    "--claim-id",
+                    "00000000-0000-0000-0000-0000000000011",
+                ],
+            ),
+            cmd(
+                4,
+                Some("graph.db"),
+                &[
+                    "claim",
+                    "acquire",
+                    "n1",
+                    "alice",
+                    "--ttl",
+                    "10",
+                    "--claim-id",
+                    "000000000-000-0000-0000-000000000001",
+                ],
+            ),
+            cmd(
+                4,
+                Some("graph.db"),
+                &[
+                    "claim",
+                    "acquire",
+                    "n1",
+                    "alice",
+                    "--ttl",
+                    "10",
+                    "--claim-id",
+                    "00000000-0000-0000-0000-00000000000g",
+                ],
+            ),
+            cmd(4, Some("graph.db"), &["claim", "retire", "not-a-uuid"]),
+            cmd(
+                4,
+                Some("graph.db"),
+                &["claim", "transfer", "not-a-uuid", "bob", "--ttl", "10"],
+            ),
+            cmd_uuid(
+                5,
+                UUID2,
+                Some("graph.db"),
+                &["claim", "acquire", "n1", "alice", "--ttl", "10"],
+            ),
+            cmd(6, Some("graph.db"), &["claim", "retire", UUID2]),
+        ],
+    );
+    assert_uuid_outcomes(&outputs);
+}
+
+fn assert_uuid_outcomes(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[2].exit_code, 0);
+    assert_eq!(outputs[3].exit_code, 0);
+    assert_uuid_rejections(outputs);
+    assert_eq!(outputs[10].exit_code, 0);
+    assert_eq!(outputs[11].exit_code, 0);
+}
+
+fn assert_uuid_rejections(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[4].exit_code, 2);
+    assert_eq!(outputs[5].exit_code, 2);
+    assert_eq!(outputs[6].exit_code, 2);
+    assert_eq!(outputs[7].exit_code, 2);
+    assert_eq!(outputs[8].exit_code, 2);
+    assert_eq!(outputs[9].exit_code, 2);
+}
+
+#[test]
+fn oracle_lean_flag_repetition_and_values() {
+    let outputs = assert_oracle_lean(
+        &[StoreSetup::Init("graph.db".into(), 0)],
+        &[
+            cmd(1, Some("graph.db"), &["vocab", "add", "node"]),
+            cmd(1, Some("graph.db"), &["vocab", "add", "link"]),
+            cmd(
+                2,
+                Some("graph.db"),
+                &["node", "record", "n1", "node", "--value", ""],
+            ),
+            cmd(
+                3,
+                Some("graph.db"),
+                &["node", "record", "n1", "link", "--value", "--not-a-flag"],
+            ),
+            cmd(
+                4,
+                Some("graph.db"),
+                &[
+                    "node",
+                    "list",
+                    "--all-of",
+                    "node",
+                    "--all-of",
+                    "link",
+                    "--none-of",
+                    "flygraph:retired",
+                ],
+            ),
+            cmd(
+                5,
+                Some("graph.db"),
+                &["store", "clock", "--db", "graph.db", "--db", "graph.db"],
+            ),
+            cmd(
+                5,
+                Some("graph.db"),
+                &["edge", "list", "--from", "n1", "--to", "n1"],
+            ),
+            cmd(5, Some("graph.db"), &["node", "list", "--all-of", "--foo"]),
+        ],
+    );
+    assert_eq!(outputs[2].exit_code, 0);
+    assert_eq!(outputs[3].exit_code, 0);
+    assert_eq!(outputs[4].exit_code, 0);
+    assert_eq!(outputs[5].exit_code, 2);
+    assert_eq!(outputs[6].exit_code, 2);
+    assert_eq!(outputs[7].exit_code, 2);
+}
+
+#[test]
+fn oracle_lean_quoting_escaping_and_delimiters() {
+    let value = "quote\" slash\\ nl\n cr\r tab\t ctl\u{0001} --- utf8 café";
+    let outputs = assert_oracle_lean(
+        &[StoreSetup::Init("graph.db".into(), 0)],
+        &[
+            cmd(1, Some("graph.db"), &["vocab", "add", "node"]),
+            cmd(
+                2,
+                Some("graph.db"),
+                &["node", "record", "n1", "node", "--value", value],
+            ),
+            cmd(3, Some("graph.db"), &["node", "get", "n1"]),
+            cmd(
+                4,
+                Some("graph.db"),
+                &["node", "get", "n1", "--format", "json"],
+            ),
+            cmd(5, Some("graph.db"), &["event", "list"]),
+            cmd(6, Some("graph.db"), &["event", "list", "--format", "json"]),
+        ],
+    );
+    assert_eq!(outputs[2].exit_code, 0);
+    assert!(outputs[2].stdout.contains(value));
+    assert_eq!(outputs[3].exit_code, 0);
+    assert!(outputs[3].stdout.contains("\\n"));
+    assert!(outputs[3].stdout.contains("\\u0001"));
+    assert_eq!(outputs[5].exit_code, 0);
+}
+
 fn token() -> impl Strategy<Value = String> {
     prop_oneof![
         Just(String::new()),
@@ -171,9 +672,9 @@ fn store_setup() -> impl Strategy<Value = StoreSetup> {
 
 fn disk_store_setup() -> impl Strategy<Value = StoreSetup> {
     prop_oneof![
-        path_token().prop_map(StoreSetup::Missing),
-        (path_token(), token()).prop_map(|(path, msg)| StoreSetup::Corrupt(path, msg)),
-        path_token().prop_map(|path| StoreSetup::Init(path, 0)),
+        shared_db_path().prop_map(StoreSetup::Missing),
+        (shared_db_path(), token()).prop_map(|(path, msg)| StoreSetup::Corrupt(path, msg)),
+        shared_db_path().prop_map(|path| StoreSetup::Init(path, 0)),
     ]
 }
 
@@ -183,6 +684,308 @@ fn cli_command() -> impl Strategy<Value = CliCommand> {
         token(),
         proptest::option::of(path_token()),
         proptest::collection::vec(token(), 0..6),
+    )
+        .prop_map(|(clock, uuid, env_db, argv)| CliCommand {
+            clock,
+            uuid,
+            env_db,
+            argv,
+        })
+}
+
+fn shared_db_path() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("flygraph.db".to_string()),
+        Just("graph.db".to_string()),
+        Just("alt.db".to_string()),
+    ]
+}
+
+fn shared_kind() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("node".to_string()),
+        Just("link".to_string()),
+        Just("flygraph:bad".to_string()),
+        Just("flygraph:retired".to_string()),
+        Just("flygraph:lease".to_string()),
+    ]
+}
+
+fn shared_node() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("n1".to_string()),
+        Just("n2".to_string()),
+        Just("n3".to_string()),
+    ]
+}
+
+fn shared_edge() -> impl Strategy<Value = String> {
+    prop_oneof![Just("e1".to_string()), Just("e2".to_string())]
+}
+
+fn shared_holder() -> impl Strategy<Value = String> {
+    prop_oneof![Just("alice".to_string()), Just("bob".to_string())]
+}
+
+fn shared_uuid() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(UUID.to_string()),
+        Just(UUID2.to_string()),
+        Just(UUID_UPPER.to_string()),
+        Just("00000000-0000-0000-0000-00000000000".to_string()),
+        Just("00000000-0000-0000-0000-00000000000g".to_string()),
+        Just("000000000000000000000000000000000001".to_string()),
+    ]
+}
+
+fn structured_setup() -> impl Strategy<Value = StoreSetup> {
+    prop_oneof![
+        shared_db_path().prop_map(StoreSetup::Missing),
+        (shared_db_path(), corrupt_message())
+            .prop_map(|(path, msg)| StoreSetup::Corrupt(path, msg)),
+        (shared_db_path(), -2i64..12).prop_map(|(path, now)| StoreSetup::Init(path, now)),
+    ]
+}
+
+fn corrupt_message() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("STORAGE: corrupt".to_string()),
+        Just("---".to_string()),
+        Just("bad\nstore".to_string()),
+    ]
+}
+
+fn maybe_format(argv: Vec<String>) -> impl Strategy<Value = Vec<String>> {
+    prop_oneof![
+        Just(argv.clone()),
+        Just(with_flag(argv.clone(), "--format", "text")),
+        Just(with_flag(argv, "--format", "json")),
+    ]
+}
+
+fn with_flag(mut argv: Vec<String>, flag: &str, value: &str) -> Vec<String> {
+    argv.push(flag.to_string());
+    argv.push(value.to_string());
+    argv
+}
+
+fn structured_argv() -> impl Strategy<Value = Vec<String>> {
+    prop_oneof![
+        Just(vec!["--help".to_string()]),
+        Just(vec!["--version".to_string()]),
+        structured_store_argv(),
+        structured_vocab_argv(),
+        structured_node_argv(),
+        structured_edge_argv(),
+        structured_claim_argv(),
+        structured_event_argv(),
+    ]
+}
+
+fn structured_store_argv() -> impl Strategy<Value = Vec<String>> {
+    prop_oneof![
+        Just(vec!["store".to_string(), "init".to_string()]),
+        Just(vec!["store".to_string(), "clock".to_string()]),
+        shared_db_path().prop_map(|db| vec![
+            "store".to_string(),
+            "clock".to_string(),
+            "--db".to_string(),
+            db
+        ]),
+    ]
+    .prop_flat_map(maybe_format)
+}
+
+fn structured_vocab_argv() -> impl Strategy<Value = Vec<String>> {
+    prop_oneof![
+        Just(vec!["vocab".to_string(), "list".to_string()]),
+        shared_kind().prop_map(|k| vec!["vocab".to_string(), "add".to_string(), k]),
+        shared_kind().prop_map(|k| vec!["vocab".to_string(), "retire".to_string(), k]),
+    ]
+    .prop_flat_map(maybe_format)
+}
+
+fn structured_node_argv() -> impl Strategy<Value = Vec<String>> {
+    prop_oneof![
+        (shared_node(), shared_kind())
+            .prop_map(|(n, k)| { vec!["node".to_string(), "record".to_string(), n, k,] }),
+        (shared_node(), shared_kind(), token()).prop_map(|(n, k, v)| {
+            vec![
+                "node".to_string(),
+                "record".to_string(),
+                n,
+                k,
+                "--value".to_string(),
+                v,
+            ]
+        }),
+        shared_node().prop_map(|n| vec!["node".to_string(), "retire".to_string(), n]),
+        shared_node().prop_map(|n| vec!["node".to_string(), "get".to_string(), n]),
+        Just(vec!["node".to_string(), "list".to_string()]),
+        shared_kind().prop_map(|k| {
+            vec![
+                "node".to_string(),
+                "list".to_string(),
+                "--all-of".to_string(),
+                k,
+            ]
+        }),
+        Just(vec!["node".to_string(), "unclaimed".to_string()]),
+        shared_node().prop_map(|n| vec!["node".to_string(), "history".to_string(), n]),
+        Just(vec![
+            "node".to_string(),
+            "list".to_string(),
+            "--limit".to_string(),
+            "1".to_string()
+        ]),
+    ]
+    .prop_flat_map(maybe_format)
+}
+
+fn structured_edge_argv() -> impl Strategy<Value = Vec<String>> {
+    prop_oneof![
+        (shared_edge(), shared_node(), shared_node(), shared_kind()).prop_map(|(e, s, d, k)| {
+            vec!["edge".to_string(), "record".to_string(), e, s, d, k]
+        }),
+        (shared_edge(), shared_node(), shared_node())
+            .prop_map(|(e, s, d)| { vec!["edge".to_string(), "retire".to_string(), e, s, d,] }),
+        shared_edge().prop_map(|e| vec!["edge".to_string(), "get".to_string(), e]),
+        Just(vec!["edge".to_string(), "list".to_string()]),
+        shared_node().prop_map(|n| {
+            vec![
+                "edge".to_string(),
+                "list".to_string(),
+                "--from".to_string(),
+                n,
+            ]
+        }),
+        shared_node().prop_map(|n| {
+            vec![
+                "edge".to_string(),
+                "list".to_string(),
+                "--to".to_string(),
+                n,
+            ]
+        }),
+    ]
+    .prop_flat_map(maybe_format)
+}
+
+fn structured_claim_argv() -> impl Strategy<Value = Vec<String>> {
+    prop_oneof![
+        (shared_node(), shared_holder()).prop_map(|(n, h)| {
+            vec![
+                "claim".to_string(),
+                "acquire".to_string(),
+                n,
+                h,
+                "--ttl".to_string(),
+                "8".to_string(),
+            ]
+        }),
+        (shared_node(), shared_holder(), shared_uuid()).prop_map(|(n, h, cid)| {
+            vec![
+                "claim".to_string(),
+                "acquire".to_string(),
+                n,
+                h,
+                "--expires-at".to_string(),
+                "20".to_string(),
+                "--claim-id".to_string(),
+                cid,
+            ]
+        }),
+        shared_uuid().prop_map(|cid| vec!["claim".to_string(), "retire".to_string(), cid]),
+        (shared_uuid(), shared_holder()).prop_map(|(cid, h)| {
+            vec![
+                "claim".to_string(),
+                "transfer".to_string(),
+                cid,
+                h,
+                "--ttl".to_string(),
+                "8".to_string(),
+            ]
+        }),
+        Just(vec!["claim".to_string(), "list".to_string()]),
+        shared_node().prop_map(|n| vec!["claim".to_string(), "get".to_string(), n]),
+        shared_node().prop_map(|n| vec!["claim".to_string(), "history".to_string(), n]),
+    ]
+    .prop_flat_map(maybe_format)
+}
+
+fn structured_event_argv() -> impl Strategy<Value = Vec<String>> {
+    prop_oneof![
+        Just(vec!["event".to_string(), "list".to_string()]),
+        Just(vec![
+            "event".to_string(),
+            "list".to_string(),
+            "--after".to_string(),
+            "0".to_string(),
+            "--limit".to_string(),
+            "2".to_string()
+        ]),
+        Just(vec![
+            "event".to_string(),
+            "list".to_string(),
+            "--now".to_string(),
+            "1_0".to_string()
+        ]),
+    ]
+    .prop_flat_map(maybe_format)
+}
+
+fn structured_command() -> impl Strategy<Value = CliCommand> {
+    (
+        -2i64..16,
+        shared_uuid(),
+        proptest::option::of(shared_db_path()),
+        structured_argv(),
+    )
+        .prop_map(|(clock, uuid, env_db, argv)| CliCommand {
+            clock,
+            uuid,
+            env_db,
+            argv,
+        })
+}
+
+fn adversarial_token() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(String::new()),
+        Just("--foo".to_string()),
+        Just("---".to_string()),
+        Just("--db".to_string()),
+        Just("--now".to_string()),
+        Just("--format".to_string()),
+        Just("--value".to_string()),
+        Just("--limit".to_string()),
+        Just("--claim-id".to_string()),
+        Just("1_0".to_string()),
+        Just("-1_000".to_string()),
+        Just("4294967296".to_string()),
+        Just("9223372036854775808".to_string()),
+        Just("-1".to_string()),
+        Just("not-a-uuid".to_string()),
+        Just("\"".to_string()),
+        Just("\\".to_string()),
+        Just("\n".to_string()),
+        Just("\t".to_string()),
+        Just("\u{0001}".to_string()),
+        Just("café".to_string()),
+        Just("store".to_string()),
+        Just("claim".to_string()),
+        Just("acquire".to_string()),
+        token(),
+        shared_uuid(),
+    ]
+}
+
+fn adversarial_command() -> impl Strategy<Value = CliCommand> {
+    (
+        any::<i64>(),
+        adversarial_token(),
+        proptest::option::of(adversarial_token()),
+        proptest::collection::vec(adversarial_token(), 0..8),
     )
         .prop_map(|(clock, uuid, env_db, argv)| CliCommand {
             clock,
@@ -214,6 +1017,36 @@ proptest! {
 
 proptest! {
     #![proptest_config(ProptestConfig {
+        cases: 128,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn oracle_matches_lean_trace_structured(
+        setups in proptest::collection::vec(structured_setup(), 0..4),
+        commands in proptest::collection::vec(structured_command(), 1..11),
+    ) {
+        prop_assert_eq!(
+            oracle::run_trace(&setups, &commands),
+            CliTraceClient::run(&setups, &commands)
+        );
+    }
+
+    #[test]
+    fn oracle_matches_lean_trace_adversarial_tokens(
+        setups in proptest::collection::vec(structured_setup(), 0..4),
+        commands in proptest::collection::vec(adversarial_command(), 0..9),
+    ) {
+        prop_assert_eq!(
+            oracle::run_trace(&setups, &commands),
+            CliTraceClient::run(&setups, &commands)
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
         cases: 32,
         failure_persistence: None,
         ..ProptestConfig::default()
@@ -223,7 +1056,7 @@ proptest! {
     #[ignore = "enable once src/ implements CLI commands"]
     fn cli_matches_lean_trace(
         setups in proptest::collection::vec(disk_store_setup(), 0..4),
-        commands in proptest::collection::vec(cli_command(), 1..6),
+        commands in proptest::collection::vec(structured_command(), 1..11),
     ) {
         let lean = CliTraceClient::run(&setups, &commands);
         let dir = TempDir::new();
