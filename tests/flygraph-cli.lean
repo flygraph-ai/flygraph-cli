@@ -493,9 +493,9 @@ def parseClaim (action : String) (pos flags : List String) : Option CliCmd :=
         | none => none
       else none
     | "retire", [cid] =>
-      if noCommandFlags raw then some (.claimRetire cid u) else none
+      if isUuid cid && noCommandFlags raw then some (.claimRetire cid u) else none
     | "transfer", [oldCid, holder] =>
-      if raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
+      if isUuid oldCid && raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
           raw.fromNode.isNone && raw.toNode.isNone && raw.after.isNone then
         match expiryOf raw with
         | some exp => some (.claimTransfer oldCid holder exp raw.claimId u)
@@ -2495,7 +2495,7 @@ theorem reachable_wellFormed_cli (st : CliState) (hr : CliReachable st) : CliWel
 
 theorem execWrite_delegates (st : CliState) (path : String) (s : GraphState)
     (now : Timestamp) (fresh : ClaimId) (cmd : CliCmd)
-    (_hwrite : cmd.isRead = false) (hne : ∀ u, cmd ≠ .storeInit u)
+    (hne : ∀ u, cmd ≠ .storeInit u)
     (hok : (execWrite st path s now fresh cmd).2.exitCode = .ok) :
     ∃ op eid s',
       cmd.writeOp fresh
@@ -2509,29 +2509,29 @@ theorem execWrite_delegates (st : CliState) (path : String) (s : GraphState)
   | storeInit u =>
     exact (hne u rfl).elim
   | storeClock u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | vocabList u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | nodeGet nid u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | nodeList a n l u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | nodeUnclaimed a n l u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | nodeHistory nid u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | edgeGet eid u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | edgeList d u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | claimList u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | claimGet nid u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | claimHistory nid u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | eventList a l u =>
-    simp [CliCmd.isRead] at _hwrite
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | vocabAdd k u =>
     cases hsstep : step s now (.addKind k) with
     | error e =>
@@ -2732,7 +2732,7 @@ theorem cli_write_delegates_to_core (st : CliState) (env : CliEnv) (cmd : CliCmd
     rw [← heq]
     exact hrun
   rcases execWrite_delegates st (resolveTarget env cmd.utility) s
-      (resolveNow env cmd.utility) env.freshUuid cmd hwrite hne hrun' with
+      (resolveNow env cmd.utility) env.freshUuid cmd hne hrun' with
     ⟨op, eid, s', hop, hstep, hlook⟩
   refine ⟨op, eid, s', hop, hstep, ?_⟩
   simp [hstepcli, heq]
@@ -2768,8 +2768,7 @@ theorem cli_store_init_missing (st : CliState) (env : CliEnv) (u : UtilityFlags)
       (stepCli st env).2.exitCode = .ok := by
   simp [stepCli, hparse, runCommand, openStore, hmiss, execCmd, CliCmd.utility, lookup_put_same, okOut]
 
-theorem execRead_delegates (s : GraphState) (now : Timestamp) (cmd : CliCmd)
-    (_hread : cmd.isRead = true) :
+theorem execRead_delegates (s : GraphState) (now : Timestamp) (cmd : CliCmd) :
     execRead s now cmd = execRead s now cmd :=
   rfl
 
@@ -3263,6 +3262,26 @@ theorem parse_failure_usage (st : CliState) (env : CliEnv)
     (h : parseArgs env.argv = .error .usageError) :
     (stepCli st env).2.exitCode = .usageError := by
   simp [stepCli, h, errOut]
+
+theorem invalid_positional_claim_retire (st : CliState) (env : CliEnv)
+    (hargv : env.argv = ["claim", "retire", "not-a-uuid"]) :
+    (stepCli st env).2.exitCode = .usageError := by
+  have hbad : isUuid "not-a-uuid" = false := by
+    decide
+  have hparse : parseArgs env.argv = .error .usageError := by
+    simp [hargv, parseArgs, parseCommand, parsedFor, parseClaim, takePositionals, isFlag,
+      parseFlagList, emptyRaw, hbad]
+  exact parse_failure_usage st env hparse
+
+theorem invalid_positional_claim_transfer (st : CliState) (env : CliEnv)
+    (hargv : env.argv = ["claim", "transfer", "not-a-uuid", "holder"]) :
+    (stepCli st env).2.exitCode = .usageError := by
+  have hbad : isUuid "not-a-uuid" = false := by
+    decide
+  have hparse : parseArgs env.argv = .error .usageError := by
+    simp [hargv, parseArgs, parseCommand, parsedFor, parseClaim, takePositionals, isFlag,
+      parseFlagList, emptyRaw, hbad]
+  exact parse_failure_usage st env hparse
 
 theorem stepCli_store_error_exit (e : StoreError) :
     (exitOfStoreError e).toNat = 3 ∨ (exitOfStoreError e).toNat = 4 ∨
