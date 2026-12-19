@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 
 const UUID: &str = "00000000-0000-0000-0000-000000000001";
-const HELP_TEXT: &str = "flygraph-cli\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
-const VERSION_TEXT: &str = "flygraph-cli 0.1.0";
+const HELP_TEXT: &str = "flygraph\ninit\nstore init|clock\nvocab list|add|retire\nnode record|retire|get|list|unclaimed|history\nedge record|retire|get|list\nclaim acquire|retire|transfer|list|get|history\nevent list\n--db --now --format --help --version";
+const VERSION_TEXT: &str = "flygraph 0.1.0";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
@@ -49,7 +49,7 @@ struct CliOut {
 }
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_flygraph-cli")
+    env!("CARGO_BIN_EXE_flygraph")
 }
 
 fn run_cli(
@@ -78,7 +78,7 @@ fn run_cli(
     if let Some(id) = uuid {
         command.env("FLYGRAPH_TEST_UUID", id);
     }
-    let output = command.output().expect("run flygraph-cli");
+    let output = command.output().expect("run flygraph");
     CliOut {
         exit_code: output.status.code().expect("cli exit code"),
         stdout: String::from_utf8(output.stdout).expect("cli stdout utf-8"),
@@ -88,6 +88,26 @@ fn run_cli(
 
 fn run_ok(cwd: &Path, argv: &[&str]) -> CliOut {
     run_cli(cwd, argv, None, Some(1), Some(UUID))
+}
+
+fn json_path(path: &str) -> String {
+    format!("{{\"path\":\"{path}\"}}")
+}
+
+fn json_i64_field(json: &str, key: &str) -> i64 {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle).expect("json field") + needle.len();
+    let rest = &json[start..];
+    let end = rest.find([',', '}']).expect("json number end");
+    rest[..end].parse().expect("json number")
+}
+
+fn json_string_field<'a>(json: &'a str, key: &str) -> &'a str {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle).expect("json field") + needle.len();
+    let rest = &json[start..];
+    let end = rest.find('"').expect("json string end");
+    &rest[..end]
 }
 
 fn assert_sidecars_inside(root: &Path) {
@@ -108,14 +128,14 @@ fn default_path_creates_dot_flygraph_on_init_and_store_init() {
     let init_dir = TempDir::new();
     let init = run_ok(init_dir.path(), &["init"]);
     assert_eq!(init.exit_code, 0);
-    assert_eq!(init.stdout, ".flygraph/flygraph.db");
+    assert_eq!(init.stdout, json_path(".flygraph/flygraph.db"));
     assert!(init_dir.path().join(".flygraph/flygraph.db").is_file());
     assert_sidecars_inside(init_dir.path());
 
     let store_dir = TempDir::new();
     let store = run_ok(store_dir.path(), &["store", "init"]);
     assert_eq!(store.exit_code, 0);
-    assert_eq!(store.stdout, ".flygraph/flygraph.db");
+    assert_eq!(store.stdout, json_path(".flygraph/flygraph.db"));
     assert!(store_dir.path().join(".flygraph/flygraph.db").is_file());
     assert_sidecars_inside(store_dir.path());
 }
@@ -126,13 +146,13 @@ fn init_creates_missing_nested_parent_dirs() {
     let nested = "nested/deep/graph.db";
     let init = run_ok(dir.path(), &["init", "--db", nested]);
     assert_eq!(init.exit_code, 0);
-    assert_eq!(init.stdout, nested);
+    assert_eq!(init.stdout, json_path(nested));
     assert!(dir.path().join(nested).is_file());
 
     let store_dir = TempDir::new();
     let store = run_ok(store_dir.path(), &["store", "init", "--db", nested]);
     assert_eq!(store.exit_code, 0);
-    assert_eq!(store.stdout, nested);
+    assert_eq!(store.stdout, json_path(nested));
     assert!(store_dir.path().join(nested).is_file());
 }
 
@@ -146,7 +166,7 @@ fn assert_flag_beats_env() {
         Some(UUID),
     );
     assert_eq!(flag.exit_code, 0);
-    assert_eq!(flag.stdout, "flag.db");
+    assert_eq!(flag.stdout, json_path("flag.db"));
     assert!(dir.path().join("flag.db").is_file());
     assert!(!dir.path().join("env.db").exists());
     assert!(!dir.path().join(".flygraph/flygraph.db").exists());
@@ -162,7 +182,7 @@ fn assert_env_beats_default() {
         Some(UUID),
     );
     assert_eq!(env.exit_code, 0);
-    assert_eq!(env.stdout, "env.db");
+    assert_eq!(env.stdout, json_path("env.db"));
     assert!(env_dir.path().join("env.db").is_file());
     assert!(!env_dir.path().join(".flygraph").exists());
 }
@@ -170,7 +190,7 @@ fn assert_env_beats_default() {
 fn assert_default_path() {
     let default_dir = TempDir::new();
     let default = run_ok(default_dir.path(), &["init"]);
-    assert_eq!(default.stdout, ".flygraph/flygraph.db");
+    assert_eq!(default.stdout, json_path(".flygraph/flygraph.db"));
     assert!(default_dir.path().join(".flygraph/flygraph.db").is_file());
 }
 
@@ -229,7 +249,7 @@ fn seed_unhooked_store(dir: &Path) {
 fn assert_wall_clock(dir: &Path, before: i64) {
     let clock = run_cli(dir, &["store", "clock"], None, None, None);
     assert_eq!(clock.exit_code, 0);
-    let stamped: i64 = clock.stdout.parse().expect("clock stdout");
+    let stamped = json_i64_field(&clock.stdout, "last_recorded_at");
     let after = unix_now();
     assert!(stamped >= before);
     assert!(stamped <= after);
@@ -246,7 +266,7 @@ fn assert_random_v4_claim(dir: &Path) {
     assert_eq!(acquire.exit_code, 0);
     let got = run_cli(dir, &["claim", "get", "n1"], None, None, None);
     assert_eq!(got.exit_code, 0);
-    let claim_id = got.stdout.split_whitespace().nth(1).expect("claim id");
+    let claim_id = json_string_field(&got.stdout, "claim_id");
     assert_canonical_v4(claim_id);
 }
 
