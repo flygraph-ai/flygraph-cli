@@ -74,6 +74,56 @@ fn lean_trace_store_init_via_cli_command() {
     assert_eq!(outputs[0].stdout, "graph.db");
     assert_eq!(outputs[1].stdout, "0");
     assert!(outputs[2].stdout.starts_with("flygraph-cli\n"));
+    assert!(outputs[2].stdout.contains("\ninit\n"));
+}
+
+#[test]
+fn oracle_lean_top_level_init_alias() {
+    let missing_default = [StoreSetup::Missing(".flygraph/flygraph.db".into())];
+    let store_init = assert_oracle_lean(
+        &missing_default,
+        &[
+            cmd(5, None, &["store", "init"]),
+            cmd(5, None, &["store", "clock"]),
+        ],
+    );
+    let top_init = assert_oracle_lean(
+        &missing_default,
+        &[cmd(5, None, &["init"]), cmd(5, None, &["store", "clock"])],
+    );
+    assert_eq!(store_init, top_init);
+    assert_eq!(top_init[0].exit_code, 0);
+    assert_eq!(top_init[0].stdout, ".flygraph/flygraph.db");
+    assert_eq!(top_init[1].exit_code, 0);
+    assert_eq!(top_init[1].stdout, "0");
+
+    let flagged_store = assert_oracle_lean(
+        &[StoreSetup::Missing("alias.db".into())],
+        &[
+            cmd(
+                7,
+                None,
+                &[
+                    "store", "init", "--db", "alias.db", "--now", "7", "--format", "json",
+                ],
+            ),
+            cmd(7, Some("alias.db"), &["store", "clock"]),
+        ],
+    );
+    let flagged_init = assert_oracle_lean(
+        &[StoreSetup::Missing("alias.db".into())],
+        &[
+            cmd(
+                7,
+                None,
+                &["init", "--db", "alias.db", "--now", "7", "--format", "json"],
+            ),
+            cmd(7, Some("alias.db"), &["store", "clock"]),
+        ],
+    );
+    assert_eq!(flagged_store, flagged_init);
+    assert_eq!(flagged_init[0].exit_code, 0);
+    assert_eq!(flagged_init[1].stdout, "0");
 }
 
 #[test]
@@ -554,6 +604,27 @@ fn assert_uuid_outcomes(outputs: &[CliTraceOutput]) {
     assert!(!outputs[12].stdout.contains(UUID_UPPER));
 }
 
+#[test]
+fn oracle_lean_fresh_uuid_non_hex_uppercase() {
+    let fresh = "ZZZZZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZZZZZZZZZ";
+    let outputs = assert_oracle_lean(
+        &[StoreSetup::Init("graph.db".into(), 0)],
+        &[
+            cmd(1, Some("graph.db"), &["vocab", "add", "node"]),
+            cmd(1, Some("graph.db"), &["node", "record", "n1", "node"]),
+            cmd_uuid(
+                2,
+                fresh,
+                Some("graph.db"),
+                &["claim", "acquire", "n1", "alice", "--ttl", "10"],
+            ),
+            cmd(3, Some("graph.db"), &["claim", "history", "n1"]),
+        ],
+    );
+    assert_eq!(outputs[2].exit_code, 0);
+    assert!(outputs[3].stdout.contains(fresh));
+}
+
 fn assert_uuid_rejections(outputs: &[CliTraceOutput]) {
     assert_eq!(outputs[4].exit_code, 2);
     assert_eq!(outputs[5].exit_code, 2);
@@ -796,6 +867,7 @@ fn structured_argv() -> BoxedStrategy<Vec<String>> {
 fn structured_store_argv() -> BoxedStrategy<Vec<String>> {
     prop_oneof![
         Just(vec!["store".to_string(), "init".to_string()]),
+        Just(vec!["init".to_string()]),
         Just(vec!["store".to_string(), "clock".to_string()]),
         shared_db_path().prop_map(|db| vec![
             "store".to_string(),
@@ -999,6 +1071,7 @@ fn adversarial_token() -> impl Strategy<Value = String> {
         Just("\u{0001}".to_string()),
         Just("café".to_string()),
         Just("store".to_string()),
+        Just("init".to_string()),
         Just("claim".to_string()),
         Just("acquire".to_string()),
         token(),
@@ -1058,6 +1131,72 @@ proptest! {
             oracle::run_trace(&setups, &commands),
             CliTraceClient::run(&setups, &commands)
         );
+    }
+
+    #[test]
+    fn oracle_matches_init_alias(
+        clock in -2i64..16,
+        db in proptest::option::of(shared_db_path()),
+        format in proptest::option::of(prop_oneof![Just("text"), Just("json")]),
+        now in proptest::option::of(-2i64..16),
+    ) {
+        let mut store_argv = vec!["store".to_string(), "init".to_string()];
+        let mut init_argv = vec!["init".to_string()];
+        if let Some(path) = &db {
+            store_argv.push("--db".to_string());
+            store_argv.push(path.clone());
+            init_argv.push("--db".to_string());
+            init_argv.push(path.clone());
+        }
+        if let Some(t) = now {
+            store_argv.push("--now".to_string());
+            store_argv.push(t.to_string());
+            init_argv.push("--now".to_string());
+            init_argv.push(t.to_string());
+        }
+        if let Some(fmt) = format {
+            store_argv.push("--format".to_string());
+            store_argv.push(fmt.to_string());
+            init_argv.push("--format".to_string());
+            init_argv.push(fmt.to_string());
+        }
+        let path = db.clone().unwrap_or_else(|| ".flygraph/flygraph.db".to_string());
+        let setups = [StoreSetup::Missing(path.clone())];
+        let clock_argv = vec!["store".to_string(), "clock".to_string()];
+        let store_cmds = [
+            CliCommand {
+                clock,
+                uuid: UUID.to_string(),
+                env_db: None,
+                argv: store_argv,
+            },
+            CliCommand {
+                clock,
+                uuid: UUID.to_string(),
+                env_db: Some(path.clone()),
+                argv: clock_argv.clone(),
+            },
+        ];
+        let init_cmds = [
+            CliCommand {
+                clock,
+                uuid: UUID.to_string(),
+                env_db: None,
+                argv: init_argv,
+            },
+            CliCommand {
+                clock,
+                uuid: UUID.to_string(),
+                env_db: Some(path),
+                argv: clock_argv,
+            },
+        ];
+        let lean_store = CliTraceClient::run(&setups, &store_cmds);
+        let lean_init = CliTraceClient::run(&setups, &init_cmds);
+        prop_assert_eq!(&lean_store, &lean_init);
+        prop_assert_eq!(oracle::run_trace(&setups, &store_cmds), lean_store);
+        prop_assert_eq!(oracle::run_trace(&setups, &init_cmds), lean_init.clone());
+        prop_assert_eq!(lean_init[1].stdout.as_str(), "0");
     }
 
     #[test]
