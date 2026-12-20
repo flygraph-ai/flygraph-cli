@@ -47,12 +47,12 @@ Run `flygraph --help` for the command list. Run `flygraph <space> <action> --hel
 |---|---|---|
 | 0 | ok | The command succeeded |
 | 2 | USAGE | Invalid arguments, flags, or values |
-| 3 | NOT_FOUND | The store does not exist, or the target node, edge, or claim does not exist |
+| 3 | NOT_FOUND | The store does not exist, or a write targets an unknown node, edge, or claim |
 | 4 | CONFLICT | Claim conflict, for example the node already holds an active lease |
 | 5 | INVARIANT | The operation breaks a store invariant |
 | 6 | STORAGE | Storage failure, for example an empty, corrupt, read-only, or directory path |
 
-On exit `3` with `database does not exist`, run `flygraph init` first. Do not retry a command that exits `2`. On exit `4`, another holder has the lease: pick other work or try later.
+Reads of a missing node, edge, or claim exit `0`. List reads such as `node get` write `[]`. `edge get` and `claim get` write `null`. Exit `3` occurs when the store does not exist, or when a write such as `node retire`, `claim retire`, or `claim transfer` targets an unknown node or claim. On exit `3` with `database does not exist`, run `flygraph init` first. Do not retry a command that exits `2`. On exit `4`, another holder has the lease: pick other work or try later.
 
 ## Commands
 
