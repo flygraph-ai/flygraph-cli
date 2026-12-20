@@ -58,20 +58,24 @@ fn open_init(path: &str, fmt: OutputFormat) -> Result<GraphStore, CliResult> {
 }
 
 fn open_existing(path: &str, fmt: OutputFormat) -> Result<GraphStore, CliResult> {
-    match Path::new(path).try_exists() {
-        Ok(true) => open_initialized(path, fmt),
-        Ok(false) => Err(not_found(fmt)),
-        Err(error) => Err(storage_io(fmt, &error)),
+    GraphStore::open_existing(path).map_err(|error| existing_fail(path, fmt, error))
+}
+
+fn existing_fail(path: &str, fmt: OutputFormat, error: StoreError) -> CliResult {
+    match error {
+        StoreError::NotFound(_) => not_found(fmt),
+        other => directory_or_store_fail(path, fmt, other),
     }
 }
 
-fn open_initialized(path: &str, fmt: OutputFormat) -> Result<GraphStore, CliResult> {
+fn directory_or_store_fail(path: &str, fmt: OutputFormat, error: StoreError) -> CliResult {
     match fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() == 0 => {
-            Err(err(fmt, 6, "STORAGE: database file is empty"))
-        }
-        Ok(_) => GraphStore::open(path).map_err(|error| store_fail(fmt, error)),
-        Err(error) => Err(storage_io(fmt, &error)),
+        Ok(meta) if meta.is_dir() => err(
+            fmt,
+            6,
+            &format!("STORAGE: unable to open database file: {path}"),
+        ),
+        _ => store_fail(fmt, error),
     }
 }
 
@@ -433,17 +437,13 @@ fn write_plain(cmd: &CliCmd, now: i64, store: &mut GraphStore) -> CliResult {
             store.record_node(now, nid, kind, value.as_deref()),
             u.format,
         ),
-        CliCmd::NodeRetire(nid, u) => finish_write(
-            store.record_node(now, nid, "flygraph:retired", None),
-            u.format,
-        ),
+        CliCmd::NodeRetire(nid, u) => finish_write(store.retire_node(now, nid), u.format),
         CliCmd::EdgeRecord(eid, src, dst, kind, u) => {
             finish_write(store.record_edge(now, eid, src, dst, kind), u.format)
         }
-        CliCmd::EdgeRetire(eid, src, dst, u) => finish_write(
-            store.record_edge(now, eid, src, dst, "flygraph:retired"),
-            u.format,
-        ),
+        CliCmd::EdgeRetire(eid, src, dst, u) => {
+            finish_write(store.retire_edge(now, eid, src, dst), u.format)
+        }
         CliCmd::ClaimRetire(cid, u) => retire_claim_now(store, now, cid, u.format),
         _ => usage_invalid(cmd.utility().format),
     }
