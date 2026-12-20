@@ -326,6 +326,193 @@ fn empty_db_file_via_env_and_default_path() {
     assert_empty_db_unchanged(&default_path);
 }
 
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+fn assert_no_sidecars(path: &Path) {
+    assert!(!sidecar(path, "-wal").exists());
+    assert!(!sidecar(path, "-shm").exists());
+}
+
+fn assert_storage_text(out: &CliOut, message: &str) {
+    assert_eq!(out.exit_code, 6);
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, format!("{message}\n"));
+}
+
+#[test]
+fn directory_db_path_keeps_storage_error_and_creates_no_sidecars() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path().join("adir")).expect("directory db");
+    let text = run_ok(
+        dir.path(),
+        &["store", "clock", "--db", "adir", "--format", "text"],
+    );
+    assert_storage_text(&text, "STORAGE: unable to open database file: adir");
+    let json = run_ok(dir.path(), &["store", "clock", "--db", "adir"]);
+    assert_eq!(json.exit_code, 6);
+    assert_eq!(
+        json.stderr,
+        json_error("STORAGE", 6, "unable to open database file: adir")
+    );
+    assert_no_sidecars(&dir.path().join("adir"));
+    assert!(dir.path().join("adir").is_dir());
+}
+
+#[test]
+fn truncated_and_corrupt_db_files_are_storage_errors_without_sidecars() {
+    let dir = TempDir::new();
+    let trunc = dir.path().join("trunc.db");
+    fs::write(&trunc, b"SQLite").expect("truncated");
+    let trunc_out = run_ok(
+        dir.path(),
+        &["store", "clock", "--db", "trunc.db", "--format", "text"],
+    );
+    assert_storage_text(&trunc_out, "STORAGE: database file is truncated: 6 bytes");
+    assert_eq!(fs::read(&trunc).expect("trunc bytes"), b"SQLite");
+    assert_no_sidecars(&trunc);
+
+    let junk = dir.path().join("junk.db");
+    fs::write(&junk, vec![b'x'; 221]).expect("junk");
+    let junk_out = run_ok(
+        dir.path(),
+        &["store", "clock", "--db", "junk.db", "--format", "text"],
+    );
+    assert_storage_text(&junk_out, "STORAGE: file is not a database");
+    assert_eq!(fs::metadata(&junk).expect("junk meta").len(), 221);
+    assert_no_sidecars(&junk);
+}
+
+fn make_readonly(path: &Path) {
+    let mut perm = fs::metadata(path).expect("meta").permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(path, perm).expect("readonly");
+}
+
+fn write_open_fails(path: &Path) -> bool {
+    fs::OpenOptions::new().write(true).open(path).is_err()
+}
+
+#[test]
+fn unwritable_db_file_is_storage_error_and_creates_no_sidecars() {
+    let dir = TempDir::new();
+    let path = dir.path().join("ro.db");
+    assert_eq!(run_ok(dir.path(), &["init", "--db", "ro.db"]).exit_code, 0);
+    make_readonly(&path);
+    if !write_open_fails(&path) {
+        return;
+    }
+    let before = fs::read(&path).expect("bytes");
+    let out = run_ok(
+        dir.path(),
+        &["store", "clock", "--db", "ro.db", "--format", "text"],
+    );
+    assert_eq!(out.exit_code, 6);
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.starts_with("STORAGE:"));
+    assert!(out.stderr.ends_with('\n'));
+    assert_eq!(fs::read(&path).expect("bytes"), before);
+    assert_no_sidecars(&path);
+}
+
+fn seed_retire_store(dir: &Path) {
+    assert_eq!(run_ok(dir, &["init", "--db", "graph.db"]).exit_code, 0);
+    assert_eq!(
+        run_ok(dir, &["vocab", "add", "node", "--db", "graph.db"]).exit_code,
+        0
+    );
+    assert_eq!(
+        run_ok(dir, &["node", "record", "n1", "node", "--db", "graph.db"]).exit_code,
+        0
+    );
+    assert_eq!(
+        run_ok(dir, &["node", "record", "n2", "node", "--db", "graph.db"]).exit_code,
+        0
+    );
+    assert_eq!(
+        run_ok(
+            dir,
+            &[
+                "edge", "record", "e1", "n1", "n2", "node", "--db", "graph.db"
+            ]
+        )
+        .exit_code,
+        0
+    );
+}
+
+fn assert_edge_retired(dir: &Path) {
+    let edge = run_ok(
+        dir,
+        &[
+            "edge", "retire", "e1", "n1", "n2", "--db", "graph.db", "--format", "text",
+        ],
+    );
+    assert_eq!(edge.exit_code, 0);
+    assert_eq!(edge.stdout, "6\n");
+    let edge_got = run_ok(
+        dir,
+        &["edge", "get", "e1", "--db", "graph.db", "--format", "text"],
+    );
+    assert_eq!(edge_got.exit_code, 0);
+    assert!(edge_got.stdout.is_empty());
+}
+
+fn assert_node_retired(dir: &Path) {
+    let node = run_ok(
+        dir,
+        &[
+            "node", "retire", "n2", "--db", "graph.db", "--format", "text",
+        ],
+    );
+    assert_eq!(node.exit_code, 0);
+    assert_eq!(node.stdout, "7\n");
+    let got = run_ok(
+        dir,
+        &["node", "get", "n2", "--db", "graph.db", "--format", "text"],
+    );
+    assert_eq!(got.exit_code, 0);
+    assert!(got.stdout.is_empty());
+    let history = run_ok(
+        dir,
+        &[
+            "node", "history", "n2", "--db", "graph.db", "--format", "text",
+        ],
+    );
+    assert_eq!(history.stdout, "1 7 n2 flygraph:retired -\n1 4 n2 node -\n");
+    let listed = run_ok(
+        dir,
+        &["node", "list", "--db", "graph.db", "--format", "text"],
+    );
+    assert!(listed.stdout.contains("n1"));
+    assert!(!listed.stdout.contains("n2"));
+}
+
+fn assert_retired_events_and_vocab(dir: &Path) {
+    let events = run_ok(
+        dir,
+        &["event", "list", "--db", "graph.db", "--format", "text"],
+    );
+    assert!(events.stdout.contains("edge 6 e1 n1 n2 flygraph:retired"));
+    assert!(events.stdout.contains("node 7 n2 flygraph:retired -"));
+    let vocab = run_ok(
+        dir,
+        &["vocab", "list", "--db", "graph.db", "--format", "text"],
+    );
+    assert!(vocab.stdout.contains("flygraph:lease"));
+    assert!(vocab.stdout.contains("flygraph:retired"));
+}
+
+#[test]
+fn node_and_edge_retire_match_retired_kind_rows() {
+    let dir = TempDir::new();
+    seed_retire_store(dir.path());
+    assert_edge_retired(dir.path());
+    assert_node_retired(dir.path());
+    assert_retired_events_and_vocab(dir.path());
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -33,7 +33,7 @@ Nothing fails when one of these is broken, so this section is the only guard:
 
 - **Library boundary.** `src/` uses only the public `flygraph_core` API (`GraphStore`, `StoreError`, `Change`, row types, `Uuid`). Do not open SQLite directly, and do not depend on `rusqlite`.
 - **Strict isolation.** `src/` must never `mod`, `include!`, `include_str!`, or otherwise pull in `tests/oracle/mod.rs` or any test code. The binary is verified independently against the Lean model and the oracle through separate CLI `proptest!`s in `tests/`.
-- **Dependencies.** `[dependencies]` contains only `flygraph-core = "1.0.0"`. `src/` uses only the Rust standard library and `flygraph_core`. Add a runtime crate only when the owner approves it, for example for a future export format. `proptest` stays a dev-dependency.
+- **Dependencies.** `[dependencies]` contains only `flygraph-core = "1.1.0"`. `src/` uses only the Rust standard library and `flygraph_core`. Add a runtime crate only when the owner approves it, for example for a future export format. `proptest` stays a dev-dependency.
 - **Documentation.** Keep `README.md` ultra-minimal in ASD-STE100. Do not add narrative documentation (`docs/guide.md` is out of scope). State only behavior that the tests verify, so the docs never drift from the code.
 
 ---
@@ -65,7 +65,7 @@ cargo deny check advisories bans licenses sources
 
 | Check | Requirement |
 |---|---|
-| **Dependencies (`Cargo.toml`)** | `[dependencies]` contains only `flygraph-core = "1.0.0"` from crates.io |
+| **Dependencies (`Cargo.toml`)** | `[dependencies]` contains only `flygraph-core = "1.1.0"` from crates.io |
 | **Formatting (`cargo fmt`)** | 100% formatted with zero diff |
 | **Lint and complexity (`clippy`)** | Zero warnings; `.unwrap()` and `.expect()` banned in `src/`; `cognitive-complexity-threshold = 10` in `clippy.toml` |
 | **MSRV** | Builds and passes tests on Rust 1.89, stable, and macOS stable |
