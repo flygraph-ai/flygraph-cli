@@ -69,6 +69,11 @@ inductive OutputFormat where
   | json
   deriving DecidableEq, Repr
 
+inductive NodeView where
+  | rows
+  | nodes
+  deriving DecidableEq, Repr
+
 inductive StoreSlot where
   | missing
   | valid (s : GraphState)
@@ -115,6 +120,7 @@ structure UtilityFlags where
   db : Option String
   now : Option Timestamp
   format : OutputFormat
+  view : NodeView
   deriving DecidableEq, Repr
 
 inductive EdgeDir where
@@ -139,6 +145,7 @@ inductive CliCmd where
   | nodeGet (nodeId : NodeId) (u : UtilityFlags)
   | nodeList (allOf noneOf : List Kind) (limit : Nat) (u : UtilityFlags)
   | nodeUnclaimed (allOf noneOf : List Kind) (limit : Nat) (u : UtilityFlags)
+  | nodeReady (allOf noneOf dependsOn doneKind : List Kind) (limit : Nat) (u : UtilityFlags)
   | nodeHistory (nodeId : NodeId) (u : UtilityFlags)
   | edgeRecord (edgeId : EdgeId) (src dst : NodeId) (kind : Kind) (u : UtilityFlags)
   | edgeRetire (edgeId : EdgeId) (src dst : NodeId) (u : UtilityFlags)
@@ -166,6 +173,7 @@ def CliCmd.utility : CliCmd → UtilityFlags
   | .nodeGet _ u => u
   | .nodeList _ _ _ u => u
   | .nodeUnclaimed _ _ _ u => u
+  | .nodeReady _ _ _ _ _ u => u
   | .nodeHistory _ u => u
   | .edgeRecord _ _ _ _ u => u
   | .edgeRetire _ _ _ u => u
@@ -190,6 +198,7 @@ def CliCmd.spaceName : CliCmd → String
   | .nodeGet _ _ => "node"
   | .nodeList _ _ _ _ => "node"
   | .nodeUnclaimed _ _ _ _ => "node"
+  | .nodeReady _ _ _ _ _ _ => "node"
   | .nodeHistory _ _ => "node"
   | .edgeRecord _ _ _ _ _ => "edge"
   | .edgeRetire _ _ _ _ => "edge"
@@ -214,6 +223,7 @@ def CliCmd.actionName : CliCmd → String
   | .nodeGet _ _ => "get"
   | .nodeList _ _ _ _ => "list"
   | .nodeUnclaimed _ _ _ _ => "unclaimed"
+  | .nodeReady _ _ _ _ _ _ => "ready"
   | .nodeHistory _ _ => "history"
   | .edgeRecord _ _ _ _ _ => "record"
   | .edgeRetire _ _ _ _ => "retire"
@@ -238,6 +248,7 @@ def CliCmd.isRead : CliCmd → Bool
   | .nodeGet _ _ => true
   | .nodeList _ _ _ _ => true
   | .nodeUnclaimed _ _ _ _ => true
+  | .nodeReady _ _ _ _ _ _ => true
   | .nodeHistory _ _ => true
   | .edgeRecord _ _ _ _ _ => false
   | .edgeRetire _ _ _ _ => false
@@ -326,16 +337,24 @@ structure RawFlags where
   ttl : Option Int
   claimId : Option ClaimId
   after : Option EventId
+  view : Option NodeView
+  dependsOn : List Kind
+  doneKind : List Kind
   deriving DecidableEq, Repr
 
 def emptyRaw : RawFlags :=
   { db := none, now := none, format := none, value := none, allOf := [], noneOf := [],
     limit := none, fromNode := none, toNode := none, expiresAt := none, ttl := none,
-    claimId := none, after := none }
+    claimId := none, after := none, view := none, dependsOn := [], doneKind := [] }
 
 def parseFormat (s : String) : Option OutputFormat :=
   if s == "text" then some .text
   else if s == "json" then some .json
+  else none
+
+def parseView (s : String) : Option NodeView :=
+  if s == "rows" then some .rows
+  else if s == "nodes" then some .nodes
   else none
 
 def setOnce {α : Type} (cur : Option α) (v : α) : Option (Option α) :=
@@ -359,7 +378,8 @@ def isGlobalName (name : String) : Bool :=
 def isKnownFlag (name : String) : Bool :=
   isGlobalName name || name == "--value" || name == "--all-of" || name == "--none-of" ||
     name == "--limit" || name == "--from" || name == "--to" || name == "--expires-at" ||
-    name == "--ttl" || name == "--claim-id" || name == "--after"
+    name == "--ttl" || name == "--claim-id" || name == "--after" || name == "--view" ||
+    name == "--depends-on" || name == "--done-kind"
 
 def applyFlag (name value : String) (raw : RawFlags) : Option RawFlags :=
   match name with
@@ -419,6 +439,14 @@ def applyFlag (name value : String) (raw : RawFlags) : Option RawFlags :=
     match parseEventId value, raw.after with
     | some n, none => some { raw with after := some n }
     | _, _ => none
+  | "--view" =>
+    match parseView value, raw.view with
+    | some v, none => some { raw with view := some v }
+    | _, _ => none
+  | "--depends-on" =>
+    if isFlag value then none else some { raw with dependsOn := raw.dependsOn ++ [value] }
+  | "--done-kind" =>
+    if isFlag value then none else some { raw with doneKind := raw.doneKind ++ [value] }
   | _ => none
 
 def nextFlag (flag : String) (rest : List String) : Option (String × String × List String) :=
@@ -465,12 +493,30 @@ def takeGlobalTokens : List String → List String × List String
         | [] => ([flag], [])
 
 def utilityOf (raw : RawFlags) : UtilityFlags :=
-  { db := raw.db, now := raw.now, format := raw.format.getD .json }
+  { db := raw.db, now := raw.now, format := raw.format.getD .json, view := raw.view.getD .rows }
 
 def noCommandFlags (raw : RawFlags) : Bool :=
   raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
     raw.fromNode.isNone && raw.toNode.isNone && raw.expiresAt.isNone && raw.ttl.isNone &&
-    raw.claimId.isNone && raw.after.isNone
+    raw.claimId.isNone && raw.after.isNone && raw.view.isNone && raw.dependsOn.isEmpty &&
+    raw.doneKind.isEmpty
+
+def noViewCommandFlags (raw : RawFlags) : Bool :=
+  raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
+    raw.fromNode.isNone && raw.toNode.isNone && raw.expiresAt.isNone && raw.ttl.isNone &&
+    raw.claimId.isNone && raw.after.isNone && raw.dependsOn.isEmpty && raw.doneKind.isEmpty
+
+def nodeFilterFlagsOk (raw : RawFlags) : Bool :=
+  raw.value.isNone && raw.fromNode.isNone && raw.toNode.isNone && raw.expiresAt.isNone &&
+    raw.ttl.isNone && raw.claimId.isNone && raw.after.isNone && raw.dependsOn.isEmpty &&
+    raw.doneKind.isEmpty
+
+def nodeReadyFlagsOk (raw : RawFlags) : Bool :=
+  raw.value.isNone && raw.fromNode.isNone && raw.toNode.isNone && raw.expiresAt.isNone &&
+    raw.ttl.isNone && raw.claimId.isNone && raw.after.isNone
+
+def noExtraFlags (raw : RawFlags) : Bool :=
+  raw.view.isNone && raw.dependsOn.isEmpty && raw.doneKind.isEmpty
 
 def expiryOf (raw : RawFlags) : Option ExpirySpec :=
   match raw.expiresAt, raw.ttl with
@@ -512,22 +558,25 @@ def parseNode (action : String) (pos flags : List String) (raw0 : RawFlags) : Op
     | "record", [nid, k] =>
       if raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone && raw.fromNode.isNone &&
           raw.toNode.isNone && raw.expiresAt.isNone && raw.ttl.isNone && raw.claimId.isNone &&
-          raw.after.isNone then
+          raw.after.isNone && noExtraFlags raw then
         some (.nodeRecord nid k raw.value u)
       else none
     | "retire", [nid] =>
       if noCommandFlags raw then some (.nodeRetire nid u) else none
     | "get", [nid] =>
-      if noCommandFlags raw then some (.nodeGet nid u) else none
+      if noViewCommandFlags raw then some (.nodeGet nid u) else none
     | "list", [] =>
-      if raw.value.isNone && raw.fromNode.isNone && raw.toNode.isNone && raw.expiresAt.isNone &&
-          raw.ttl.isNone && raw.claimId.isNone && raw.after.isNone then
+      if nodeFilterFlagsOk raw then
         some (.nodeList raw.allOf raw.noneOf (raw.limit.getD defaultLimit) u)
       else none
     | "unclaimed", [] =>
-      if raw.value.isNone && raw.fromNode.isNone && raw.toNode.isNone && raw.expiresAt.isNone &&
-          raw.ttl.isNone && raw.claimId.isNone && raw.after.isNone then
+      if nodeFilterFlagsOk raw then
         some (.nodeUnclaimed raw.allOf raw.noneOf (raw.limit.getD defaultLimit) u)
+      else none
+    | "ready", [] =>
+      if nodeReadyFlagsOk raw then
+        some (.nodeReady raw.allOf raw.noneOf raw.dependsOn raw.doneKind
+          (raw.limit.getD defaultLimit) u)
       else none
     | "history", [nid] =>
       if noCommandFlags raw then some (.nodeHistory nid u) else none
@@ -547,7 +596,8 @@ def parseEdge (action : String) (pos flags : List String) (raw0 : RawFlags) : Op
       if noCommandFlags raw then some (.edgeGet eid u) else none
     | "list", [] =>
       if raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
-          raw.expiresAt.isNone && raw.ttl.isNone && raw.claimId.isNone && raw.after.isNone then
+          raw.expiresAt.isNone && raw.ttl.isNone && raw.claimId.isNone && raw.after.isNone &&
+          noExtraFlags raw then
         match raw.fromNode, raw.toNode with
         | none, none => some (.edgeList .all u)
         | some nid, none => some (.edgeList (.fromNode nid) u)
@@ -564,7 +614,7 @@ def parseClaim (action : String) (pos flags : List String) (raw0 : RawFlags) : O
     match action, pos with
     | "acquire", [nid, holder] =>
       if raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
-          raw.fromNode.isNone && raw.toNode.isNone && raw.after.isNone then
+          raw.fromNode.isNone && raw.toNode.isNone && raw.after.isNone && noExtraFlags raw then
         match expiryOf raw with
         | some exp => some (.claimAcquire nid holder exp raw.claimId u)
         | none => none
@@ -573,7 +623,7 @@ def parseClaim (action : String) (pos flags : List String) (raw0 : RawFlags) : O
       if isUuid cid && noCommandFlags raw then some (.claimRetire (normalizeUuid cid) u) else none
     | "transfer", [oldCid, holder] =>
       if isUuid oldCid && raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.limit.isNone &&
-          raw.fromNode.isNone && raw.toNode.isNone && raw.after.isNone then
+          raw.fromNode.isNone && raw.toNode.isNone && raw.after.isNone && noExtraFlags raw then
         match expiryOf raw with
         | some exp => some (.claimTransfer (normalizeUuid oldCid) holder exp raw.claimId u)
         | none => none
@@ -594,7 +644,8 @@ def parseEvent (action : String) (pos flags : List String) (raw0 : RawFlags) : O
     match action, pos with
     | "list", [] =>
       if raw.value.isNone && raw.allOf.isEmpty && raw.noneOf.isEmpty && raw.fromNode.isNone &&
-          raw.toNode.isNone && raw.expiresAt.isNone && raw.ttl.isNone && raw.claimId.isNone then
+          raw.toNode.isNone && raw.expiresAt.isNone && raw.ttl.isNone && raw.claimId.isNone &&
+          noExtraFlags raw then
         some (.eventList (raw.after.getD 0) (raw.limit.getD defaultLimit) u)
       else none
     | _, _ => none
@@ -630,6 +681,7 @@ def isHelpLeaf (s a : String) : Bool :=
   | "node", "get" => true
   | "node", "list" => true
   | "node", "unclaimed" => true
+  | "node", "ready" => true
   | "node", "history" => true
   | "edge", "record" => true
   | "edge", "retire" => true
@@ -647,6 +699,7 @@ def isHelpLeaf (s a : String) : Bool :=
 def helpTopicOf : List String → Option HelpTopic
   | [] => some .root
   | ["init"] => some (.leaf "store" "init")
+  | ["ready"] => some (.leaf "node" "ready")
   | [space] =>
     if isHelpSpace space then some (.space space) else none
   | [space, action] =>
@@ -700,6 +753,10 @@ def parseMain (argv : List String) : Option Parsed :=
     match rest with
     | "init" :: more =>
       match parseStore "init" (takePositionals more).1 (takePositionals more).2 raw0 with
+      | some cmd => some (.command cmd)
+      | none => none
+    | "ready" :: more =>
+      match parseNode "ready" (takePositionals more).1 (takePositionals more).2 raw0 with
       | some cmd => some (.command cmd)
       | none => none
     | space :: action :: more =>
@@ -767,6 +824,7 @@ def flagDup (name : String) (raw : RawFlags) : Bool :=
   | "--ttl" => raw.ttl.isSome
   | "--claim-id" => raw.claimId.isSome
   | "--after" => raw.after.isSome
+  | "--view" => raw.view.isSome
   | _ => false
 
 def diagnoseFlagValue (name value : String) (raw : RawFlags) : Option UsageReason :=
@@ -816,6 +874,9 @@ def firstDisallowed (space action : String) (raw : RawFlags) : Option String :=
     else if raw.ttl.isSome then some "--ttl"
     else if raw.claimId.isSome then some "--claim-id"
     else if raw.after.isSome then some "--after"
+    else if raw.view.isSome then some "--view"
+    else if !raw.dependsOn.isEmpty then some "--depends-on"
+    else if !raw.doneKind.isEmpty then some "--done-kind"
     else none
   | "node", "list" | "node", "unclaimed" =>
     if raw.value.isSome then some "--value"
@@ -825,6 +886,31 @@ def firstDisallowed (space action : String) (raw : RawFlags) : Option String :=
     else if raw.ttl.isSome then some "--ttl"
     else if raw.claimId.isSome then some "--claim-id"
     else if raw.after.isSome then some "--after"
+    else if !raw.dependsOn.isEmpty then some "--depends-on"
+    else if !raw.doneKind.isEmpty then some "--done-kind"
+    else none
+  | "node", "ready" =>
+    if raw.value.isSome then some "--value"
+    else if raw.fromNode.isSome then some "--from"
+    else if raw.toNode.isSome then some "--to"
+    else if raw.expiresAt.isSome then some "--expires-at"
+    else if raw.ttl.isSome then some "--ttl"
+    else if raw.claimId.isSome then some "--claim-id"
+    else if raw.after.isSome then some "--after"
+    else none
+  | "node", "get" =>
+    if raw.value.isSome then some "--value"
+    else if !raw.allOf.isEmpty then some "--all-of"
+    else if !raw.noneOf.isEmpty then some "--none-of"
+    else if raw.limit.isSome then some "--limit"
+    else if raw.fromNode.isSome then some "--from"
+    else if raw.toNode.isSome then some "--to"
+    else if raw.expiresAt.isSome then some "--expires-at"
+    else if raw.ttl.isSome then some "--ttl"
+    else if raw.claimId.isSome then some "--claim-id"
+    else if raw.after.isSome then some "--after"
+    else if !raw.dependsOn.isEmpty then some "--depends-on"
+    else if !raw.doneKind.isEmpty then some "--done-kind"
     else none
   | "edge", "list" =>
     if raw.value.isSome then some "--value"
@@ -835,6 +921,9 @@ def firstDisallowed (space action : String) (raw : RawFlags) : Option String :=
     else if raw.ttl.isSome then some "--ttl"
     else if raw.claimId.isSome then some "--claim-id"
     else if raw.after.isSome then some "--after"
+    else if raw.view.isSome then some "--view"
+    else if !raw.dependsOn.isEmpty then some "--depends-on"
+    else if !raw.doneKind.isEmpty then some "--done-kind"
     else none
   | "claim", "acquire" | "claim", "transfer" =>
     if raw.value.isSome then some "--value"
@@ -844,6 +933,9 @@ def firstDisallowed (space action : String) (raw : RawFlags) : Option String :=
     else if raw.fromNode.isSome then some "--from"
     else if raw.toNode.isSome then some "--to"
     else if raw.after.isSome then some "--after"
+    else if raw.view.isSome then some "--view"
+    else if !raw.dependsOn.isEmpty then some "--depends-on"
+    else if !raw.doneKind.isEmpty then some "--done-kind"
     else none
   | "event", "list" =>
     if raw.value.isSome then some "--value"
@@ -854,6 +946,9 @@ def firstDisallowed (space action : String) (raw : RawFlags) : Option String :=
     else if raw.expiresAt.isSome then some "--expires-at"
     else if raw.ttl.isSome then some "--ttl"
     else if raw.claimId.isSome then some "--claim-id"
+    else if raw.view.isSome then some "--view"
+    else if !raw.dependsOn.isEmpty then some "--depends-on"
+    else if !raw.doneKind.isEmpty then some "--done-kind"
     else none
   | _, _ =>
     if raw.value.isSome then some "--value"
@@ -866,6 +961,9 @@ def firstDisallowed (space action : String) (raw : RawFlags) : Option String :=
     else if raw.ttl.isSome then some "--ttl"
     else if raw.claimId.isSome then some "--claim-id"
     else if raw.after.isSome then some "--after"
+    else if raw.view.isSome then some "--view"
+    else if !raw.dependsOn.isEmpty then some "--depends-on"
+    else if !raw.doneKind.isEmpty then some "--done-kind"
     else none
 
 def expectedPositionals : String → String → List String
@@ -879,6 +977,7 @@ def expectedPositionals : String → String → List String
   | "node", "get" => ["node_id"]
   | "node", "list" => []
   | "node", "unclaimed" => []
+  | "node", "ready" => []
   | "node", "history" => ["node_id"]
   | "edge", "record" => ["edge_id", "src_node_id", "dst_node_id", "kind"]
   | "edge", "retire" => ["edge_id", "src_node_id", "dst_node_id"]
@@ -932,6 +1031,7 @@ def diagnoseShape (rest : List String) (raw0 : RawFlags) : UsageReason :=
   | [] => .missingCommand
   | tok :: more =>
     if tok == "init" then diagnoseLeaf "store" "init" more raw0
+    else if tok == "ready" then diagnoseLeaf "node" "ready" more raw0
     else if isFlag tok then
       match diagnoseFlags rest raw0 with
       | .error r => r
@@ -952,6 +1052,7 @@ def diagnoseHelpPos (pos : List String) : UsageReason :=
   match pos with
   | [] => .missingCommand
   | ["init"] => .missingCommand
+  | ["ready"] => .missingCommand
   | [space] =>
     if isHelpSpace space then .missingCommand else .unknownCommand space
   | [space, action] =>
@@ -1155,6 +1256,40 @@ def formatLines (fmt : OutputFormat) (text : List String) (json : List String) :
   | .text => joinLines text
   | .json => jsonArray json
 
+def groupNodeRows (rows : List NodeRow) : List (NodeId × List NodeRow) :=
+  (distinctIds (rows.map (·.nodeId))).map fun nid =>
+    (nid, rows.filter fun r => r.nodeId == nid)
+
+def renderKindJson (r : NodeRow) : String :=
+  "{\"event_id\":" ++ toString r.eventId ++ ",\"kind\":" ++ jsonEscape r.kind ++
+    ",\"value\":" ++ jsonOptString r.value ++ "}"
+
+def renderNodeGroupJson (g : NodeId × List NodeRow) : String :=
+  "{\"node_id\":" ++ jsonEscape g.1 ++ ",\"kinds\":" ++ jsonArray (g.2.map renderKindJson) ++ "}"
+
+def renderNodes (fmt : OutputFormat) (view : NodeView) (rows : List NodeRow) : String :=
+  match fmt, view with
+  | .text, _ => joinLines (rows.map renderNodeText)
+  | .json, .rows => jsonArray (rows.map renderNodeJson)
+  | .json, .nodes => jsonArray ((groupNodeRows rows).map renderNodeGroupJson)
+
+def dstDone (s : GraphState) (doneKind : List Kind) (nid : NodeId) : Bool :=
+  doneKind.any fun k => s.carries nid k
+
+def nodeBlocked (s : GraphState) (dependsOn doneKind : List Kind) (nid : NodeId) : Bool :=
+  s.activeEdges.any fun e =>
+    e.srcNodeId == nid && dependsOn.contains e.kind && !dstDone s doneKind e.dstNodeId
+
+def readyIds (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) : List NodeId :=
+  (distinctIds ((s.unclaimedNodes allOf noneOf now defaultLimit).map (·.nodeId))).filter
+    fun nid => !nodeBlocked s dependsOn doneKind nid
+
+def readyNodes (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (limit : Nat) : List NodeRow :=
+  if dependsOn.isEmpty then s.unclaimedNodes allOf noneOf now limit
+  else ((readyIds s allOf noneOf dependsOn doneKind now).take limit).flatMap s.nodeById
+
 def exitHelpLines : List String :=
   ["0 ok", "2 usage", "3 not found", "4 conflict", "5 invariant", "6 storage"]
 
@@ -1171,6 +1306,7 @@ def globalFlagLines : List String :=
 def rootHelpLines : List String :=
   [ "flygraph"
   , "init"
+  , "ready"
   , "store init"
   , "store clock"
   , "vocab list"
@@ -1181,6 +1317,7 @@ def rootHelpLines : List String :=
   , "node get <node_id>"
   , "node list"
   , "node unclaimed"
+  , "node ready"
   , "node history <node_id>"
   , "edge record <edge_id> <src_node_id> <dst_node_id> <kind>"
   , "edge retire <edge_id> <src_node_id> <dst_node_id>"
@@ -1199,7 +1336,7 @@ def spaceHelpLines : String → List String
   | "vocab" => ["vocab", "list", "add <kind>", "retire <kind>"]
   | "node" =>
     ["node", "record <node_id> <kind>", "retire <node_id>", "get <node_id>", "list",
-      "unclaimed", "history <node_id>"]
+      "unclaimed", "ready", "history <node_id>"]
   | "edge" =>
     ["edge", "record <edge_id> <src_node_id> <dst_node_id> <kind>",
       "retire <edge_id> <src_node_id> <dst_node_id>", "get <edge_id>", "list"]
@@ -1220,6 +1357,7 @@ def leafUsageLine : String → String → String
   | "node", "get" => "node get <node_id>"
   | "node", "list" => "node list"
   | "node", "unclaimed" => "node unclaimed"
+  | "node", "ready" => "node ready"
   | "node", "history" => "node history <node_id>"
   | "edge", "record" => "edge record <edge_id> <src_node_id> <dst_node_id> <kind>"
   | "edge", "retire" => "edge retire <edge_id> <src_node_id> <dst_node_id>"
@@ -1236,10 +1374,16 @@ def leafUsageLine : String → String → String
 
 def leafFlagLines : String → String → List String
   | "node", "record" => ["--value <string>"]
+  | "node", "get" => ["--view rows|nodes default rows"]
   | "node", "list" =>
-    ["--all-of <kind>", "--none-of <kind>", "--limit <nat> default 4294967295"]
+    ["--all-of <kind>", "--none-of <kind>", "--limit <nat> default 4294967295",
+      "--view rows|nodes default rows"]
   | "node", "unclaimed" =>
-    ["--all-of <kind>", "--none-of <kind>", "--limit <nat> default 4294967295"]
+    ["--all-of <kind>", "--none-of <kind>", "--limit <nat> default 4294967295",
+      "--view rows|nodes default rows"]
+  | "node", "ready" =>
+    ["--depends-on <edge_kind>", "--done-kind <kind>", "--all-of <kind>", "--none-of <kind>",
+      "--limit <nat> default 4294967295", "--view rows|nodes default rows"]
   | "edge", "list" => ["--from <node_id>", "--to <node_id>"]
   | "claim", "acquire" =>
     ["--ttl <i64>", "--expires-at <i64>", "--claim-id <uuid>",
@@ -1258,7 +1402,7 @@ def helpText : HelpTopic → String
     joinLines ([leafUsageLine s a] ++ leafFlagLines s a ++ globalFlagLines ++ exitHelpLines)
 
 def versionText : String :=
-  "flygraph 0.1.1"
+  "flygraph 0.2.0"
 
 def renderWriteOk (fmt : OutputFormat) (eid : EventId) : String :=
   match fmt with
@@ -1343,17 +1487,17 @@ def execRead (s : GraphState) (now : Timestamp) (cmd : CliCmd) : String :=
     | .json =>
       "{\"version\":" ++ toString s.vocabVersion ++ ",\"kinds\":" ++
         jsonArray (s.activeVocabulary.map jsonEscape) ++ "}"
-  | .nodeGet nid _ =>
-    let rows := s.nodeById nid
-    formatLines fmt (rows.map renderNodeText) (rows.map renderNodeJson)
-  | .nodeList allOf noneOf limit _ =>
+  | .nodeGet nid u =>
+    renderNodes fmt u.view (s.nodeById nid)
+  | .nodeList allOf noneOf limit u =>
     let rows :=
       if allOf.isEmpty && noneOf.isEmpty && limit == defaultLimit then s.activeNodes
       else s.nodesByKinds allOf noneOf limit
-    formatLines fmt (rows.map renderNodeText) (rows.map renderNodeJson)
-  | .nodeUnclaimed allOf noneOf limit _ =>
-    let rows := s.unclaimedNodes allOf noneOf now limit
-    formatLines fmt (rows.map renderNodeText) (rows.map renderNodeJson)
+    renderNodes fmt u.view rows
+  | .nodeUnclaimed allOf noneOf limit u =>
+    renderNodes fmt u.view (s.unclaimedNodes allOf noneOf now limit)
+  | .nodeReady allOf noneOf dependsOn doneKind limit u =>
+    renderNodes fmt u.view (readyNodes s allOf noneOf dependsOn doneKind now limit)
   | .nodeHistory nid _ =>
     let rows := s.nodeHistory nid
     formatLines fmt
@@ -1605,7 +1749,16 @@ theorem parseMain_command_only (argv : List String) (p : Parsed)
             simp [hs] at h
             cases h
             exact ⟨cmd, rfl⟩
-        · simp [hi] at h
+        · by_cases hrdy : tok = "ready"
+          · subst hrdy
+            cases hs : parseNode "ready" (takePositionals []).1 (takePositionals []).2 raw0 with
+            | none =>
+              simp [hs] at h
+            | some cmd =>
+              simp [hs] at h
+              cases h
+              exact ⟨cmd, rfl⟩
+          · simp [hi, hrdy] at h
       | cons action more =>
         simp [hr] at h
         by_cases hi : tok = "init"
@@ -1618,13 +1771,23 @@ theorem parseMain_command_only (argv : List String) (p : Parsed)
             simp [hs] at h
             cases h
             exact ⟨cmd, rfl⟩
-        · cases hc : parseCommand tok action more raw0 with
-          | none =>
-            simp [hc] at h
-          | some cmd =>
-            simp [hc] at h
-            cases h
-            exact ⟨cmd, rfl⟩
+        · by_cases hrdy : tok = "ready"
+          · subst hrdy
+            cases hs : parseNode "ready" (takePositionals (action :: more)).1
+                (takePositionals (action :: more)).2 raw0 with
+            | none =>
+              simp [hs] at h
+            | some cmd =>
+              simp [hs] at h
+              cases h
+              exact ⟨cmd, rfl⟩
+          · cases hc : parseCommand tok action more raw0 with
+            | none =>
+              simp [hc] at h
+            | some cmd =>
+              simp [hc] at h
+              cases h
+              exact ⟨cmd, rfl⟩
 
 theorem parseMain_not_help (argv : List String) (topic : HelpTopic) :
     parseMain argv ≠ some (.help topic) := by
@@ -1885,6 +2048,8 @@ theorem execWrite_path_isolation (st : CliState) (target : String) (s : GraphSta
     simp [CliCmd.writeOp]
   | nodeUnclaimed a n l u =>
     simp [CliCmd.writeOp]
+  | nodeReady a n d k l u =>
+    simp [CliCmd.writeOp]
   | nodeHistory nid u =>
     simp [CliCmd.writeOp]
   | edgeGet eid u =>
@@ -1980,6 +2145,8 @@ theorem execWrite_error_state (st : CliState) (path : String) (s : GraphState)
     simp [CliCmd.writeOp]
   | nodeUnclaimed a n l u =>
     simp [CliCmd.writeOp]
+  | nodeReady a n d k l u =>
+    simp [CliCmd.writeOp]
   | nodeHistory nid u =>
     simp [CliCmd.writeOp]
   | edgeGet eid u =>
@@ -2020,6 +2187,9 @@ theorem runCommand_error_state (st : CliState) (env : CliEnv) (cmd : CliCmd)
     cases hlook : lookupStore st (resolveTarget env u) <;>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
   | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
+  | nodeReady a n d k l u =>
     cases hlook : lookupStore st (resolveTarget env u) <;>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, okOut, errOut] at h ⊢
   | nodeHistory nid u =>
@@ -2181,6 +2351,9 @@ theorem runCommand_read_state (st : CliState) (env : CliEnv) (cmd : CliCmd)
   | nodeUnclaimed a n l u =>
     cases hlook : lookupStore st (resolveTarget env u) <;>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeReady a n d k l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
   | nodeHistory nid u =>
     cases hlook : lookupStore st (resolveTarget env u) <;>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
@@ -2235,6 +2408,9 @@ theorem runCommand_path_isolation (st : CliState) (env : CliEnv) (cmd : CliCmd) 
     cases hlook : lookupStore st (resolveTarget env u) <;>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
   | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+  | nodeReady a n d k l u =>
     cases hlook : lookupStore st (resolveTarget env u) <;>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
   | nodeHistory nid u =>
@@ -2477,6 +2653,8 @@ theorem execWrite_preserves_wf (st : CliState) (path : String) (s : GraphState)
     simpa [CliCmd.writeOp] using hwf
   | nodeUnclaimed a n l u =>
     simpa [CliCmd.writeOp] using hwf
+  | nodeReady a n d k l u =>
+    simpa [CliCmd.writeOp] using hwf
   | nodeHistory nid u =>
     simpa [CliCmd.writeOp] using hwf
   | edgeGet eid u =>
@@ -2517,6 +2695,8 @@ theorem runCommand_preserves_wf (st : CliState) (env : CliEnv) (cmd : CliCmd)
   | nodeList a n l u =>
     cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hwf
   | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hwf
+  | nodeReady a n d k l u =>
     cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hwf
   | nodeHistory nid u =>
     cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hwf
@@ -2762,6 +2942,8 @@ theorem execWrite_preserves_reachable (st : CliState) (path : String) (s : Graph
     simpa [CliCmd.writeOp] using hr
   | nodeUnclaimed a n l u =>
     simpa [CliCmd.writeOp] using hr
+  | nodeReady a n d k l u =>
+    simpa [CliCmd.writeOp] using hr
   | nodeHistory nid u =>
     simpa [CliCmd.writeOp] using hr
   | edgeGet eid u =>
@@ -2802,6 +2984,8 @@ theorem runCommand_preserves_reachable (st : CliState) (env : CliEnv) (cmd : Cli
   | nodeList a n l u =>
     cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
   | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
+  | nodeReady a n d k l u =>
     cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
   | nodeHistory nid u =>
     cases hlook : lookupStore st (resolveTarget env u) <;> simp [openStore, hlook, execCmd, CliCmd.isRead, CliCmd.utility] <;> exact hr
@@ -3056,6 +3240,9 @@ theorem execWrite_append_only (st : CliState) (path : String) (s : GraphState)
   | nodeUnclaimed a n l u =>
     simp [CliCmd.writeOp, hslot, slotAppendOnly]
     exact isAppendOnly_refl s
+  | nodeReady a n d k l u =>
+    simp [CliCmd.writeOp, hslot, slotAppendOnly]
+    exact isAppendOnly_refl s
   | nodeHistory nid u =>
     simp [CliCmd.writeOp, hslot, slotAppendOnly]
     exact isAppendOnly_refl s
@@ -3108,6 +3295,10 @@ theorem runCommand_append_only (st : CliState) (env : CliEnv) (cmd : CliCmd) :
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, slotAppendOnly] <;>
       first | exact isAppendOnly_refl _ | rfl
   | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) <;>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, slotAppendOnly] <;>
+      first | exact isAppendOnly_refl _ | rfl
+  | nodeReady a n d k l u =>
     cases hlook : lookupStore st (resolveTarget env u) <;>
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead, slotAppendOnly] <;>
       first | exact isAppendOnly_refl _ | rfl
@@ -3284,6 +3475,8 @@ theorem execWrite_delegates (st : CliState) (path : String) (s : GraphState)
     simp [execWrite, CliCmd.writeOp, errOut] at hok
   | nodeUnclaimed a n l u =>
     simp [execWrite, CliCmd.writeOp, errOut] at hok
+  | nodeReady a n d k l u =>
+    simp [execWrite, CliCmd.writeOp, errOut] at hok
   | nodeHistory nid u =>
     simp [execWrite, CliCmd.writeOp, errOut] at hok
   | edgeGet eid u =>
@@ -3417,6 +3610,8 @@ theorem runCommand_of_valid_write (st : CliState) (env : CliEnv) (cmd : CliCmd) 
   | nodeList a n l u =>
     simp [CliCmd.isRead] at hwrite
   | nodeUnclaimed a n l u =>
+    simp [CliCmd.isRead] at hwrite
+  | nodeReady a n d k l u =>
     simp [CliCmd.isRead] at hwrite
   | nodeHistory nid u =>
     simp [CliCmd.isRead] at hwrite
@@ -3581,6 +3776,9 @@ theorem cli_read_delegates_to_core (st : CliState) (env : CliEnv) (cmd : CliCmd)
   | nodeUnclaimed a n l u =>
     simp [CliCmd.utility] at hslot
     simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
+  | nodeReady a n d k l u =>
+    simp [CliCmd.utility] at hslot
+    simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
   | nodeHistory nid u =>
     simp [CliCmd.utility] at hslot
     simp [stepCli, hparse, runCommand, openStore, hslot, execCmd, CliCmd.utility, CliCmd.isRead, okOut]
@@ -3662,6 +3860,17 @@ theorem runCommand_stream (st : CliState) (env : CliEnv) (cmd : CliCmd) :
       simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
       exact okOut_contract _
   | nodeUnclaimed a n l u =>
+    cases hlook : lookupStore st (resolveTarget env u) with
+    | missing =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ _ (by decide)
+    | corrupt msg =>
+      simp [runCommand, openStore, hlook, CliCmd.utility]
+      exact errOut_contract _ _ _ (by decide)
+    | valid s =>
+      simp [runCommand, openStore, hlook, execCmd, CliCmd.utility, CliCmd.isRead]
+      exact okOut_contract _
+  | nodeReady a n d k l u =>
     cases hlook : lookupStore st (resolveTarget env u) with
     | missing =>
       simp [runCommand, openStore, hlook, CliCmd.utility]
@@ -3996,6 +4205,11 @@ theorem flag_ne_init (flag : String) (hflag : isFlag flag = true) : flag ≠ "in
   subst h
   simp [isFlag] at hflag
 
+theorem flag_ne_ready (flag : String) (hflag : isFlag flag = true) : flag ≠ "ready" := by
+  intro h
+  subst h
+  simp [isFlag] at hflag
+
 theorem flag_not_help_space (flag : String) (hflag : isFlag flag = true) :
     isHelpSpace flag = false := by
   unfold isHelpSpace
@@ -4023,11 +4237,12 @@ theorem parseMain_leading_nonglobal (flag : String) (xs : List String)
     unfold takeGlobalTokens
     simp [hglob]
   have hi := flag_ne_init flag hflag
+  have hrdy := flag_ne_ready flag hflag
   unfold parseMain
   simp [hlead, parseFlagList]
   cases xs with
   | nil =>
-    simp [hi]
+    simp [hi, hrdy]
   | cons a rest =>
     cases rest with
     | nil =>
@@ -4163,5 +4378,435 @@ theorem stepCli_store_error_exit (e : StoreError) :
     (exitOfStoreError e).toNat = 3 ∨ (exitOfStoreError e).toNat = 4 ∨
       (exitOfStoreError e).toNat = 5 ∨ (exitOfStoreError e).toNat = 6 :=
   storeError_exit_bijection.1 e
+
+theorem ready_empty_dependsOn (s : GraphState) (allOf noneOf doneKind : List Kind)
+    (now : Timestamp) (limit : Nat) :
+    readyNodes s allOf noneOf [] doneKind now limit =
+      s.unclaimedNodes allOf noneOf now limit := by
+  simp [readyNodes]
+
+theorem mem_readyIds (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (nid : NodeId) :
+    nid ∈ readyIds s allOf noneOf dependsOn doneKind now ↔
+      nid ∈ distinctIds ((s.unclaimedNodes allOf noneOf now defaultLimit).map (·.nodeId)) ∧
+        nodeBlocked s dependsOn doneKind nid = false := by
+  simp [readyIds, List.mem_filter]
+
+theorem dependsOn_nonempty_isEmpty (dependsOn : List Kind) (hne : dependsOn ≠ []) :
+    dependsOn.isEmpty = false := by
+  cases dependsOn with
+  | nil => exact (hne rfl).elim
+  | cons _ _ => rfl
+
+theorem mem_readyNodes_nonempty (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (limit : Nat) (hne : dependsOn ≠ []) (r : NodeRow) :
+    r ∈ readyNodes s allOf noneOf dependsOn doneKind now limit ↔
+      r ∈ s.activeNodes ∧
+        r.nodeId ∈ (readyIds s allOf noneOf dependsOn doneKind now).take limit := by
+  have hempty := dependsOn_nonempty_isEmpty dependsOn hne
+  simp only [readyNodes, hempty]
+  simp [List.mem_flatMap]
+  constructor
+  · intro h
+    obtain ⟨nid, hn, hr⟩ := h
+    have hx := (nodeById_exact s nid r).mp hr
+    exact ⟨hx.1, hx.2 ▸ hn⟩
+  · intro h
+    exact ⟨r.nodeId, h.2, (nodeById_exact s r.nodeId r).mpr ⟨h.1, rfl⟩⟩
+
+theorem mem_distinctIds_map_nodeId (rows : List NodeRow) (nid : NodeId)
+    (h : nid ∈ distinctIds (rows.map (·.nodeId))) :
+    ∃ r, r ∈ rows ∧ r.nodeId = nid := by
+  induction rows with
+  | nil =>
+    simp [distinctIds] at h
+  | cons x xs ih =>
+    simp [distinctIds] at h
+    cases h with
+    | inl hx =>
+      exact ⟨x, List.mem_cons_self, hx.symm⟩
+    | inr hxs =>
+      have ⟨r, hr, hid⟩ := ih hxs.1
+      exact ⟨r, List.mem_cons_of_mem _ hr, hid⟩
+
+theorem unclaimed_row_of_id (s : GraphState) (allOf noneOf : List Kind) (now : Timestamp)
+    (nid : NodeId)
+    (h : nid ∈ distinctIds ((s.unclaimedNodes allOf noneOf now defaultLimit).map (·.nodeId))) :
+    ∃ r, r ∈ s.unclaimedNodes allOf noneOf now defaultLimit ∧ r.nodeId = nid :=
+  mem_distinctIds_map_nodeId _ nid h
+
+theorem ready_subset_unclaimed (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (limit : Nat) (hlim : limit ≤ defaultLimit) (r : NodeRow)
+    (h : r ∈ readyNodes s allOf noneOf dependsOn doneKind now limit) :
+    r ∈ s.unclaimedNodes allOf noneOf now defaultLimit := by
+  by_cases hempty : dependsOn = []
+  · subst hempty
+    have hr : r ∈ s.unclaimedNodes allOf noneOf now limit := by
+      simpa [readyNodes] using h
+    exact unclaimedNodes_limit_mono s allOf noneOf now limit defaultLimit hlim r hr
+  · have hmemr := (mem_readyNodes_nonempty s allOf noneOf dependsOn doneKind now limit hempty r).mp h
+    have ha := hmemr.1
+    have hid := hmemr.2
+    have hmem := List.mem_of_mem_take hid
+    have hdist := ((mem_readyIds s allOf noneOf dependsOn doneKind now r.nodeId).mp hmem).1
+    have ⟨row, hrow, hidrow⟩ := unclaimed_row_of_id s allOf noneOf now r.nodeId hdist
+    exact unclaimedNodes_whole_nodes s allOf noneOf now defaultLimit row r hrow ha hidrow.symm
+
+theorem ready_sound (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (limit : Nat) (hlim : limit ≤ defaultLimit) (r : NodeRow)
+    (h : r ∈ readyNodes s allOf noneOf dependsOn doneKind now limit) :
+    r ∈ s.activeNodes ∧ s.matchesKinds allOf noneOf r.nodeId = true ∧
+      s.leaseOn r.nodeId now = none ∧
+        (dependsOn = [] ∨ nodeBlocked s dependsOn doneKind r.nodeId = false) := by
+  have hu := ready_subset_unclaimed s allOf noneOf dependsOn doneKind now limit hlim r h
+  have hsnd := unclaimedNodes_sound s allOf noneOf now defaultLimit r hu
+  refine ⟨hsnd.1, hsnd.2.1, hsnd.2.2, ?_⟩
+  by_cases hempty : dependsOn = []
+  · exact Or.inl hempty
+  · have hmemr := (mem_readyNodes_nonempty s allOf noneOf dependsOn doneKind now limit hempty r).mp h
+    have hmem := List.mem_of_mem_take hmemr.2
+    have hb := ((mem_readyIds s allOf noneOf dependsOn doneKind now r.nodeId).mp hmem).2
+    exact Or.inr hb
+
+theorem distinctIds_length_le_cli (l : List NodeId) : (distinctIds l).length ≤ l.length := by
+  induction l with
+  | nil =>
+    simp [distinctIds]
+  | cons x xs ih =>
+    simp [distinctIds]
+    exact Nat.le_trans (List.length_filter_le _ _) ih
+
+theorem mem_distinctIds_cli (l : List NodeId) (a : NodeId) : a ∈ distinctIds l ↔ a ∈ l := by
+  induction l with
+  | nil =>
+    simp [distinctIds]
+  | cons x xs ih =>
+    simp [distinctIds, ih]
+    constructor
+    · intro h
+      cases h with
+      | inl hx => exact Or.inl hx
+      | inr hf => exact Or.inr hf.1
+    · intro h
+      cases h with
+      | inl hx => exact Or.inl hx
+      | inr hx =>
+        by_cases heq : a = x
+        · exact Or.inl heq
+        · exact Or.inr ⟨hx, by simp [heq]⟩
+
+theorem readyIds_length_le_nodes (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) :
+    (readyIds s allOf noneOf dependsOn doneKind now).length ≤ s.nodes.length := by
+  have hf : (readyIds s allOf noneOf dependsOn doneKind now).length ≤
+      (distinctIds ((s.unclaimedNodes allOf noneOf now defaultLimit).map (·.nodeId))).length :=
+    List.length_filter_le _ _
+  have hids := unclaimedNodes_ids s allOf noneOf now defaultLimit
+  have htakeLen : ∀ (n : Nat) (xs : List NodeId), (xs.take n).length ≤ xs.length := by
+    intro n xs
+    induction xs generalizing n with
+    | nil =>
+      simp
+    | cons x rest ih =>
+      cases n with
+      | zero =>
+        simp
+      | succ m =>
+        rw [List.take_succ_cons, List.length_cons, List.length_cons]
+        exact Nat.succ_le_succ (ih m)
+  have htake := htakeLen defaultLimit
+    ((distinctIds (s.nodes.reverse.map (·.nodeId))).filter fun nid =>
+      s.nodeActive nid && s.matchesKinds allOf noneOf nid && !s.nodeHasActiveClaim nid now)
+  have hfilt := List.length_filter_le
+    (fun nid => s.nodeActive nid && s.matchesKinds allOf noneOf nid && !s.nodeHasActiveClaim nid now)
+    (distinctIds (s.nodes.reverse.map (·.nodeId)))
+  have hdist := distinctIds_length_le_cli (s.nodes.reverse.map (·.nodeId))
+  have hmap : (s.nodes.reverse.map (·.nodeId)).length = s.nodes.length := by
+    simp
+  rw [hids] at hf
+  have hlen : (distinctIds (s.nodes.reverse.map (·.nodeId))).length ≤ s.nodes.length := by
+    simpa [hmap] using hdist
+  exact Nat.le_trans hf (Nat.le_trans htake (Nat.le_trans hfilt hlen))
+
+theorem ready_complete (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (limit : Nat) (hl : s.nodes.length ≤ limit)
+    (hlim : limit ≤ defaultLimit) (r : NodeRow) (ha : r ∈ s.activeNodes)
+    (hm : s.matchesKinds allOf noneOf r.nodeId = true) (hn : s.leaseOn r.nodeId now = none)
+    (hb : dependsOn = [] ∨ nodeBlocked s dependsOn doneKind r.nodeId = false) :
+    r ∈ readyNodes s allOf noneOf dependsOn doneKind now limit := by
+  have hu : r ∈ s.unclaimedNodes allOf noneOf now limit :=
+    unclaimedNodes_complete s allOf noneOf now limit hl r ha hm hn
+  by_cases hempty : dependsOn = []
+  · subst hempty
+    simpa [readyNodes] using hu
+  · have hb' : nodeBlocked s dependsOn doneKind r.nodeId = false := by
+      cases hb with
+      | inl h => exact (hempty h).elim
+      | inr h => exact h
+    have hudef : r ∈ s.unclaimedNodes allOf noneOf now defaultLimit :=
+      unclaimedNodes_limit_mono s allOf noneOf now limit defaultLimit hlim r hu
+    have hdist : r.nodeId ∈
+        distinctIds ((s.unclaimedNodes allOf noneOf now defaultLimit).map (·.nodeId)) :=
+      (mem_distinctIds_cli _ r.nodeId).mpr (List.mem_map.mpr ⟨r, hudef, rfl⟩)
+    have hready : r.nodeId ∈ readyIds s allOf noneOf dependsOn doneKind now :=
+      (mem_readyIds s allOf noneOf dependsOn doneKind now r.nodeId).mpr ⟨hdist, hb'⟩
+    have hlen : (readyIds s allOf noneOf dependsOn doneKind now).length ≤ limit :=
+      Nat.le_trans (readyIds_length_le_nodes s allOf noneOf dependsOn doneKind now) hl
+    exact (mem_readyNodes_nonempty s allOf noneOf dependsOn doneKind now limit hempty r).mpr
+      ⟨ha, by rw [List.take_of_length_le hlen]; exact hready⟩
+
+theorem ready_whole_nodes (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (limit : Nat) (r a : NodeRow)
+    (hr : r ∈ readyNodes s allOf noneOf dependsOn doneKind now limit)
+    (ha : a ∈ s.activeNodes) (hid : a.nodeId = r.nodeId) :
+    a ∈ readyNodes s allOf noneOf dependsOn doneKind now limit := by
+  by_cases hempty : dependsOn = []
+  · subst hempty
+    have hr' : r ∈ s.unclaimedNodes allOf noneOf now limit := by
+      simpa [readyNodes] using hr
+    have := unclaimedNodes_whole_nodes s allOf noneOf now limit r a hr' ha hid
+    simpa [readyNodes] using this
+  · have hmemr := (mem_readyNodes_nonempty s allOf noneOf dependsOn doneKind now limit hempty r).mp hr
+    exact (mem_readyNodes_nonempty s allOf noneOf dependsOn doneKind now limit hempty a).mpr
+      ⟨ha, hid ▸ hmemr.2⟩
+
+theorem ready_limit_prefix (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (m n : Nat) (hmn : m ≤ n) :
+    readyNodes s allOf noneOf dependsOn doneKind now m <+:
+      readyNodes s allOf noneOf dependsOn doneKind now n := by
+  by_cases hempty : dependsOn = []
+  · subst hempty
+    simpa [readyNodes] using unclaimedNodes_limit_prefix s allOf noneOf now m n hmn
+  · have hempty' := dependsOn_nonempty_isEmpty dependsOn hempty
+    simp [readyNodes, hempty']
+    have ⟨rest, hrest⟩ := List.take_prefix_take_left
+      (l := readyIds s allOf noneOf dependsOn doneKind now) hmn
+    exact ⟨rest.flatMap s.nodeById, by rw [← hrest, List.flatMap_append]⟩
+
+theorem distinctIds_nodup_cli (l : List NodeId) : (distinctIds l).Nodup := by
+  induction l with
+  | nil =>
+    simp [distinctIds]
+  | cons x xs ih =>
+    simp [distinctIds, List.nodup_cons]
+    exact ih.filter _
+
+theorem readyIds_nodup (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) : (readyIds s allOf noneOf dependsOn doneKind now).Nodup :=
+  (distinctIds_nodup_cli _).filter _
+
+theorem map_nodeId_of_all (nid : NodeId) (rows : List NodeRow)
+    (h : ∀ r ∈ rows, r.nodeId = nid) :
+    rows.map (·.nodeId) = List.replicate rows.length nid := by
+  induction rows with
+  | nil =>
+    simp
+  | cons r rs ih =>
+    have hr : r.nodeId = nid := h r (List.mem_cons.mpr (Or.inl rfl))
+    have hs : ∀ q ∈ rs, q.nodeId = nid := fun q hq => h q (List.mem_cons.mpr (Or.inr hq))
+    rw [List.map_cons, hr, ih hs, List.length_cons, List.replicate_succ]
+
+theorem map_nodeId_nodeById (s : GraphState) (nid : NodeId) :
+    (s.nodeById nid).map (·.nodeId) = List.replicate (s.nodeById nid).length nid :=
+  map_nodeId_of_all nid _ fun r hr => ((nodeById_exact s nid r).mp hr).2
+
+theorem filter_ne_distinctIds (nid : NodeId) (rest : List NodeId) (hnot : nid ∉ rest) :
+    (distinctIds rest).filter (fun y => y != nid) = distinctIds rest := by
+  apply List.filter_eq_self.mpr
+  intro y hy
+  simp
+  intro heq
+  subst heq
+  exact hnot ((mem_distinctIds_cli rest y).mp hy)
+
+theorem distinctIds_replicate_append (nid : NodeId) (n : Nat) (rest : List NodeId)
+    (hpos : 0 < n) (hnot : nid ∉ rest) :
+    distinctIds (List.replicate n nid ++ rest) = nid :: distinctIds rest := by
+  induction n with
+  | zero =>
+    cases hpos
+  | succ k ih =>
+    cases k with
+    | zero =>
+      simp [List.replicate, distinctIds, filter_ne_distinctIds nid rest hnot]
+    | succ k' =>
+      have hk : 0 < k' + 1 := Nat.succ_pos _
+      have hrec := ih hk
+      rw [List.replicate_succ, List.cons_append, distinctIds, hrec]
+      simp [filter_ne_distinctIds nid rest hnot]
+
+theorem distinctIds_nodeById_flatMap (s : GraphState) (ids : List NodeId) (hn : ids.Nodup)
+    (hf : ∀ a ∈ ids, s.nodeById a ≠ []) :
+    distinctIds ((ids.flatMap s.nodeById).map (·.nodeId)) = ids := by
+  induction ids with
+  | nil =>
+    simp [distinctIds]
+  | cons a rest ih =>
+    have hnd := List.nodup_cons.mp hn
+    have hne := hf a (List.mem_cons.mpr (Or.inl rfl))
+    have hlen : 0 < (s.nodeById a).length := Nat.pos_of_ne_zero (fun h0 => hne (List.eq_nil_of_length_eq_zero h0))
+    have hnot : a ∉ (rest.flatMap s.nodeById).map (·.nodeId) := by
+      intro hmem
+      obtain ⟨r, hr, hid⟩ := List.mem_map.mp hmem
+      obtain ⟨b, hb, hrb⟩ := List.mem_flatMap.mp hr
+      have := ((nodeById_exact s b r).mp hrb).2
+      exact hnd.1 (by
+        have hab : a = b := (hid.symm.trans this)
+        exact hab ▸ hb)
+    rw [List.flatMap_cons, List.map_append, map_nodeId_nodeById]
+    have := distinctIds_replicate_append a (s.nodeById a).length
+      ((rest.flatMap s.nodeById).map (·.nodeId)) hlen hnot
+    rw [this]
+    have hrest : ∀ b ∈ rest, s.nodeById b ≠ [] := fun b hb => hf b (List.mem_cons_of_mem _ hb)
+    simp [ih hnd.2 hrest]
+
+theorem ready_limit_count (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (now : Timestamp) (limit : Nat) :
+    (distinctIds ((readyNodes s allOf noneOf dependsOn doneKind now limit).map (·.nodeId))).length ≤
+      limit := by
+  by_cases hempty : dependsOn = []
+  · subst hempty
+    simpa [readyNodes] using unclaimedNodes_limit_count s allOf noneOf now limit
+  · have hempty' := dependsOn_nonempty_isEmpty dependsOn hempty
+    simp [readyNodes, hempty']
+    have hf : ∀ a ∈ (readyIds s allOf noneOf dependsOn doneKind now).take limit,
+        s.nodeById a ≠ [] := by
+      intro a ha
+      have hmem : a ∈ readyIds s allOf noneOf dependsOn doneKind now := List.mem_of_mem_take ha
+      have hdist := ((mem_readyIds s allOf noneOf dependsOn doneKind now a).mp hmem).1
+      have ⟨row, hrow, hid⟩ := unclaimed_row_of_id s allOf noneOf now a hdist
+      have hact := (unclaimedNodes_sound s allOf noneOf now defaultLimit row hrow).1
+      have := nodeById_ne_nil s row.nodeId (activeNodes_nodeActive s row hact)
+      simpa [hid] using this
+    have hids := distinctIds_nodeById_flatMap s
+      ((readyIds s allOf noneOf dependsOn doneKind now).take limit)
+      ((readyIds_nodup s allOf noneOf dependsOn doneKind now).sublist (List.take_sublist _ _)) hf
+    rw [hids]
+    exact List.length_take_le limit _
+
+theorem ready_claimable (s : GraphState) (allOf noneOf dependsOn doneKind : List Kind)
+    (t now : Timestamp) (limit : Nat) (hlim : limit ≤ defaultLimit) (r : NodeRow)
+    (holder : String) (exp : Timestamp) (cid : ClaimId)
+    (ht : t ≤ maxTs s.lastRecordedAt now)
+    (hr : r ∈ readyNodes s allOf noneOf dependsOn doneKind t limit)
+    (hfresh : s.claimExists cid = false) (hexp : maxTs s.lastRecordedAt now < exp) :
+    ∃ s', step s now (.acquireClaim r.nodeId holder exp cid) = .ok (s.lastEventId + 1, s') :=
+  unclaimedNodes_claimable s allOf noneOf t now defaultLimit r holder exp cid ht
+    (ready_subset_unclaimed s allOf noneOf dependsOn doneKind t limit hlim r hr) hfresh hexp
+
+theorem parseFlagList_nil (raw : RawFlags) : parseFlagList [] raw = some raw :=
+  rfl
+
+theorem parseNode_ready_names (pos flags : List String) (raw0 : RawFlags) (cmd : CliCmd)
+    (h : parseNode "ready" pos flags raw0 = some cmd) :
+    cmd.spaceName = "node" ∧ cmd.actionName = "ready" := by
+  unfold parseNode at h
+  cases hf : parseFlagList flags raw0 with
+  | none =>
+    simp [hf] at h
+  | some raw =>
+    simp [hf] at h
+    by_cases hpos : pos = []
+    · subst hpos
+      by_cases hok : nodeReadyFlagsOk raw = true
+      · simp [hok] at h
+        cases h
+        simp [CliCmd.spaceName, CliCmd.actionName]
+      · simp [hok] at h
+    · simp [hpos] at h
+
+theorem ready_alias_equiv (flags : List String) :
+    parseMain ("ready" :: flags) = parseMain ("node" :: "ready" :: flags) := by
+  have h1 : takeGlobalTokens ("ready" :: flags) = ([], "ready" :: flags) := by
+    unfold takeGlobalTokens splitEqFlag isGlobalName
+    simp
+  have h2 : takeGlobalTokens ("node" :: "ready" :: flags) = ([], "node" :: "ready" :: flags) := by
+    unfold takeGlobalTokens splitEqFlag isGlobalName
+    simp
+  unfold parseMain
+  rw [h1, h2]
+  simp [parseFlagList]
+  cases hp : parseNode "ready" (takePositionals flags).1 (takePositionals flags).2 emptyRaw with
+  | none =>
+    simp [parseCommand, parsedFor, hp]
+  | some cmd =>
+    have hn := parseNode_ready_names _ _ _ _ hp
+    simp [parseCommand, parsedFor, hp, hn]
+
+theorem nodeBlocked_doneKind_mono (s : GraphState) (dependsOn doneKind doneKind' : List Kind)
+    (nid : NodeId) (hsub : ∀ k, k ∈ doneKind → k ∈ doneKind')
+    (hb : nodeBlocked s dependsOn doneKind nid = false) :
+    nodeBlocked s dependsOn doneKind' nid = false := by
+  simp [nodeBlocked, List.any_eq_false] at hb ⊢
+  intro e he hsrc hk
+  have := hb e he hsrc hk
+  simp [dstDone, List.any_eq_true] at this ⊢
+  rcases this with ⟨k, hk', hc⟩
+  exact ⟨k, hsub k hk', hc⟩
+
+theorem ready_doneKind_mono (s : GraphState) (allOf noneOf dependsOn doneKind doneKind' : List Kind)
+    (now : Timestamp) (hsub : ∀ k, k ∈ doneKind → k ∈ doneKind') (r : NodeRow)
+    (h : r ∈ readyNodes s allOf noneOf dependsOn doneKind now defaultLimit) :
+    r ∈ readyNodes s allOf noneOf dependsOn doneKind' now defaultLimit := by
+  by_cases hempty : dependsOn = []
+  · subst hempty
+    simpa [readyNodes] using h
+  · have hmemr :=
+      (mem_readyNodes_nonempty s allOf noneOf dependsOn doneKind now defaultLimit hempty r).mp h
+    have hmem := List.mem_of_mem_take hmemr.2
+    have hids := (mem_readyIds s allOf noneOf dependsOn doneKind now r.nodeId).mp hmem
+    have hb' := nodeBlocked_doneKind_mono s dependsOn doneKind doneKind' r.nodeId hsub hids.2
+    have hready : r.nodeId ∈ readyIds s allOf noneOf dependsOn doneKind' now :=
+      (mem_readyIds s allOf noneOf dependsOn doneKind' now r.nodeId).mpr ⟨hids.1, hb'⟩
+    have hlen : (readyIds s allOf noneOf dependsOn doneKind' now).length ≤ defaultLimit := by
+      have hf := List.length_filter_le (fun nid => !nodeBlocked s dependsOn doneKind' nid)
+        (distinctIds ((s.unclaimedNodes allOf noneOf now defaultLimit).map (·.nodeId)))
+      exact Nat.le_trans hf (unclaimedNodes_limit_count s allOf noneOf now defaultLimit)
+    exact (mem_readyNodes_nonempty s allOf noneOf dependsOn doneKind' now defaultLimit hempty r).mpr
+      ⟨hmemr.1, by rw [List.take_of_length_le hlen]; exact hready⟩
+
+theorem ready_ids_weaken (s : GraphState) (allOf noneOf _dependsOn _doneKind : List Kind)
+    (now : Timestamp) (blocked blocked' : NodeId → Bool)
+    (himp : ∀ nid, blocked nid = false → blocked' nid = false) (nid : NodeId)
+    (h : nid ∈ (distinctIds ((s.unclaimedNodes allOf noneOf now defaultLimit).map (·.nodeId))).filter
+      fun id => !blocked id) :
+    nid ∈ (distinctIds ((s.unclaimedNodes allOf noneOf now defaultLimit).map (·.nodeId))).filter
+      fun id => !blocked' id := by
+  have hf := List.mem_filter.mp h
+  refine List.mem_filter.mpr ⟨hf.1, ?_⟩
+  have hb : blocked nid = false := by
+    simpa using hf.2
+  simp [himp nid hb]
+theorem groupNodeRows_ids (rows : List NodeRow) :
+    (groupNodeRows rows).map (·.1) = distinctIds (rows.map (·.nodeId)) := by
+  simp [groupNodeRows, List.map_map]
+  induction distinctIds (rows.map (·.nodeId)) with
+  | nil =>
+    rfl
+  | cons x xs ih =>
+    simp [ih]
+
+theorem groupNodeRows_group (rows : List NodeRow) (nid : NodeId) (rs : List NodeRow)
+    (h : (nid, rs) ∈ groupNodeRows rows) :
+    rs = rows.filter fun r => r.nodeId == nid := by
+  unfold groupNodeRows at h
+  obtain ⟨id, hid, heq⟩ := List.mem_map.mp h
+  cases heq
+  rfl
+
+theorem groupNodeRows_flatten_mem (rows : List NodeRow) (row : NodeRow) :
+    row ∈ (groupNodeRows rows).flatMap (·.2) ↔ row ∈ rows := by
+  constructor
+  · intro h
+    obtain ⟨p, hp, hr⟩ := List.mem_flatMap.mp h
+    have hgrp := groupNodeRows_group rows p.1 p.2 hp
+    exact (List.mem_filter.mp (hgrp ▸ hr)).1
+  · intro h
+    have hid : row.nodeId ∈ distinctIds (rows.map (·.nodeId)) :=
+      (mem_distinctIds_cli _ _).mpr (List.mem_map.mpr ⟨row, h, rfl⟩)
+    refine List.mem_flatMap.mpr ⟨(row.nodeId, rows.filter fun r => r.nodeId == row.nodeId), ?_, ?_⟩
+    · unfold groupNodeRows
+      exact List.mem_map.mpr ⟨row.nodeId, hid, rfl⟩
+    · simp [h]
 
 end FlygraphCliSpec

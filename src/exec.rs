@@ -107,6 +107,7 @@ fn is_read(cmd: &CliCmd) -> bool {
             | CliCmd::NodeGet(_, _)
             | CliCmd::NodeList(_, _, _, _)
             | CliCmd::NodeUnclaimed(_, _, _, _)
+            | CliCmd::NodeReady(_, _, _, _, _, _)
             | CliCmd::NodeHistory(_, _)
             | CliCmd::EdgeGet(_, _)
             | CliCmd::EdgeList(_, _)
@@ -121,13 +122,14 @@ fn exec_read(cmd: &CliCmd, now: i64, store: &GraphStore) -> CliResult {
     match cmd {
         CliCmd::StoreClock(u) => read_clock(store, u.format),
         CliCmd::VocabList(u) => read_vocab(store, u.format),
-        CliCmd::NodeGet(nid, u) => read_node(store, nid, u.format),
+        CliCmd::NodeGet(nid, u) => read_node(store, nid, u.format, u.view),
         CliCmd::NodeList(all_of, none_of, limit, u) => {
-            read_node_list(store, all_of, none_of, *limit, u.format)
+            read_node_list(store, all_of, none_of, *limit, u.format, u.view)
         }
         CliCmd::NodeUnclaimed(all_of, none_of, limit, u) => {
-            read_unclaimed(store, all_of, none_of, now, *limit, u.format)
+            read_unclaimed(store, all_of, none_of, now, *limit, u.format, u.view)
         }
+        CliCmd::NodeReady(_, _, _, _, _, _) => read_ready(store, cmd, now),
         CliCmd::NodeHistory(nid, u) => read_node_history(store, nid, u.format),
         CliCmd::EdgeGet(eid, u) => read_edge(store, eid, u.format),
         CliCmd::EdgeList(dir, u) => read_edge_list(store, dir, u.format),
@@ -153,9 +155,14 @@ fn read_vocab(store: &GraphStore, fmt: OutputFormat) -> CliResult {
     }
 }
 
-fn read_node(store: &GraphStore, nid: &str, fmt: OutputFormat) -> CliResult {
+fn read_node(
+    store: &GraphStore,
+    nid: &str,
+    fmt: OutputFormat,
+    view: crate::format::NodeView,
+) -> CliResult {
     match store.active_node(nid) {
-        Ok(rows) => ok(render_nodes(fmt, &rows)),
+        Ok(rows) => ok(render_nodes(fmt, view, &rows)),
         Err(error) => store_fail(fmt, error),
     }
 }
@@ -166,6 +173,7 @@ fn read_node_list(
     none_of: &[String],
     limit: u64,
     fmt: OutputFormat,
+    view: crate::format::NodeView,
 ) -> CliResult {
     let rows = if all_of.is_empty() && none_of.is_empty() && limit == crate::args::DEFAULT_LIMIT {
         store.active_nodes()
@@ -173,7 +181,7 @@ fn read_node_list(
         store.nodes_by_kinds(&as_strs(all_of), &as_strs(none_of), limit_u32(limit))
     };
     match rows {
-        Ok(rows) => ok(render_nodes(fmt, &rows)),
+        Ok(rows) => ok(render_nodes(fmt, view, &rows)),
         Err(error) => store_fail(fmt, error),
     }
 }
@@ -185,11 +193,95 @@ fn read_unclaimed(
     now: i64,
     limit: u64,
     fmt: OutputFormat,
+    view: crate::format::NodeView,
 ) -> CliResult {
     match store.unclaimed_nodes(&as_strs(all_of), &as_strs(none_of), now, limit_u32(limit)) {
-        Ok(rows) => ok(render_nodes(fmt, &rows)),
+        Ok(rows) => ok(render_nodes(fmt, view, &rows)),
         Err(error) => store_fail(fmt, error),
     }
+}
+
+fn read_ready(store: &GraphStore, cmd: &CliCmd, now: i64) -> CliResult {
+    let CliCmd::NodeReady(_, _, _, _, _, u) = cmd else {
+        return usage_invalid(cmd.utility().format);
+    };
+    match ready_rows(store, cmd, now) {
+        Ok(rows) => ok(render_nodes(u.format, u.view, &rows)),
+        Err(error) => store_fail(u.format, error),
+    }
+}
+
+fn ready_rows(
+    store: &GraphStore,
+    cmd: &CliCmd,
+    now: i64,
+) -> Result<Vec<flygraph_core::NodeRow>, flygraph_core::StoreError> {
+    let CliCmd::NodeReady(all_of, none_of, depends_on, done_kind, limit, _) = cmd else {
+        return Ok(Vec::new());
+    };
+    if depends_on.is_empty() {
+        return store.unclaimed_nodes(&as_strs(all_of), &as_strs(none_of), now, limit_u32(*limit));
+    }
+    let candidates = store.unclaimed_nodes(&as_strs(all_of), &as_strs(none_of), now, u32::MAX)?;
+    let edges = store.active_edges()?;
+    let active = store.active_nodes()?;
+    let ids = ready_ids(&candidates, &edges, &active, depends_on, done_kind);
+    Ok(limit_ready_rows(&candidates, &ids, *limit))
+}
+
+fn ready_ids(
+    candidates: &[flygraph_core::NodeRow],
+    edges: &[flygraph_core::EdgeRow],
+    active: &[flygraph_core::NodeRow],
+    depends_on: &[String],
+    done_kind: &[String],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for row in candidates {
+        if ids.iter().any(|id| id == &row.node_id) {
+            continue;
+        }
+        if !node_blocked(&row.node_id, edges, active, depends_on, done_kind) {
+            ids.push(row.node_id.clone());
+        }
+    }
+    ids
+}
+
+fn node_blocked(
+    nid: &str,
+    edges: &[flygraph_core::EdgeRow],
+    active: &[flygraph_core::NodeRow],
+    depends_on: &[String],
+    done_kind: &[String],
+) -> bool {
+    edges.iter().any(|edge| {
+        edge.src_node_id == nid
+            && depends_on.iter().any(|k| k == &edge.kind)
+            && !dst_done(&edge.dst_node_id, active, done_kind)
+    })
+}
+
+fn dst_done(nid: &str, active: &[flygraph_core::NodeRow], done_kind: &[String]) -> bool {
+    done_kind.iter().any(|kind| {
+        active
+            .iter()
+            .any(|row| row.node_id == nid && row.kind == *kind)
+    })
+}
+
+fn limit_ready_rows(
+    candidates: &[flygraph_core::NodeRow],
+    ids: &[String],
+    limit: u64,
+) -> Vec<flygraph_core::NodeRow> {
+    let keep = ids.iter().take(limit as usize);
+    let keep: Vec<&String> = keep.collect();
+    candidates
+        .iter()
+        .filter(|row| keep.contains(&&row.node_id))
+        .cloned()
+        .collect()
 }
 
 fn read_node_history(store: &GraphStore, nid: &str, fmt: OutputFormat) -> CliResult {

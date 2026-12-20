@@ -7,7 +7,7 @@ const K_LEASE: &str = "flygraph:lease";
 const RESERVED_PREFIX: &str = "flygraph:";
 const DEFAULT_DB_PATH: &str = ".flygraph/flygraph.db";
 const DEFAULT_LIMIT: u64 = 4294967295;
-const VERSION_TEXT: &str = "flygraph 0.1.1";
+const VERSION_TEXT: &str = "flygraph 0.2.0";
 const USAGE_OVERFLOW: &str = "USAGE: now + ttl overflow";
 const USAGE_INVALID_WRITE: &str = "USAGE: invalid write";
 const MISSING_DB: &str = "NOT_FOUND: database does not exist";
@@ -110,6 +110,12 @@ enum OutputFormat {
     Json,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NodeView {
+    Rows,
+    Nodes,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum StoreSlot {
     Missing,
@@ -142,6 +148,7 @@ struct UtilityFlags {
     db: Option<String>,
     now: Option<i64>,
     format: OutputFormat,
+    view: NodeView,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,6 +176,14 @@ enum CliCmd {
     NodeGet(String, UtilityFlags),
     NodeList(Vec<String>, Vec<String>, u64, UtilityFlags),
     NodeUnclaimed(Vec<String>, Vec<String>, u64, UtilityFlags),
+    NodeReady(
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        u64,
+        UtilityFlags,
+    ),
     NodeHistory(String, UtilityFlags),
     EdgeRecord(String, String, String, String, UtilityFlags),
     EdgeRetire(String, String, String, UtilityFlags),
@@ -212,6 +227,9 @@ struct RawFlags {
     ttl: Option<i64>,
     claim_id: Option<String>,
     after: Option<u64>,
+    view: Option<NodeView>,
+    depends_on: Vec<String>,
+    done_kind: Vec<String>,
 }
 
 fn max_ts(a: i64, b: i64) -> i64 {
@@ -470,6 +488,38 @@ impl CoreState {
             .into_iter()
             .flat_map(|nid| self.node_by_id(&nid))
             .collect()
+    }
+
+    fn ready_nodes(
+        &self,
+        all_of: &[String],
+        none_of: &[String],
+        depends_on: &[String],
+        done_kind: &[String],
+        now: i64,
+        limit: u64,
+    ) -> Vec<NodeRow> {
+        if depends_on.is_empty() {
+            return self.unclaimed_nodes(all_of, none_of, now, limit);
+        }
+        let candidates = self.unclaimed_nodes(all_of, none_of, now, DEFAULT_LIMIT);
+        let ids = distinct_ids(candidates.iter().map(|r| r.node_id.clone()));
+        let ready: Vec<String> = ids
+            .into_iter()
+            .filter(|nid| !self.node_blocked(nid, depends_on, done_kind))
+            .collect();
+        take_limit(ready, limit)
+            .into_iter()
+            .flat_map(|nid| self.node_by_id(&nid))
+            .collect()
+    }
+
+    fn node_blocked(&self, nid: &str, depends_on: &[String], done_kind: &[String]) -> bool {
+        self.active_edges().iter().any(|e| {
+            e.src_node_id == nid
+                && depends_on.iter().any(|k| k == &e.kind)
+                && !done_kind.iter().any(|k| self.carries(&e.dst_node_id, k))
+        })
     }
 
     fn unclaimed_candidate(
@@ -1094,6 +1144,9 @@ fn is_known_flag(name: &str) -> bool {
         || name == "--ttl"
         || name == "--claim-id"
         || name == "--after"
+        || name == "--view"
+        || name == "--depends-on"
+        || name == "--done-kind"
 }
 
 fn is_hex_char(c: char) -> bool {
@@ -1159,6 +1212,9 @@ impl RawFlags {
             ttl: None,
             claim_id: None,
             after: None,
+            view: None,
+            depends_on: Vec::new(),
+            done_kind: Vec::new(),
         }
     }
 }
@@ -1171,6 +1227,22 @@ fn parse_format(s: &str) -> Option<OutputFormat> {
     } else {
         None
     }
+}
+
+fn parse_view(s: &str) -> Option<NodeView> {
+    if s == "rows" {
+        Some(NodeView::Rows)
+    } else if s == "nodes" {
+        Some(NodeView::Nodes)
+    } else {
+        None
+    }
+}
+
+fn set_view(value: &str, raw: &mut RawFlags) -> Option<()> {
+    let view = parse_view(value)?;
+    raw.view = set_once(&raw.view, view)?;
+    Some(())
 }
 
 fn set_once<T>(cur: &Option<T>, v: T) -> Option<Option<T>> {
@@ -1286,6 +1358,18 @@ fn apply_node_flag(flag: &str, value: &str, raw: &mut RawFlags) -> Option<bool> 
             set_to(value, raw)?;
             Some(true)
         }
+        "--view" => {
+            set_view(value, raw)?;
+            Some(true)
+        }
+        "--depends-on" => {
+            push_kind(value, &mut raw.depends_on)?;
+            Some(true)
+        }
+        "--done-kind" => {
+            push_kind(value, &mut raw.done_kind)?;
+            Some(true)
+        }
         _ => Some(false),
     }
 }
@@ -1399,7 +1483,12 @@ fn utility_of(raw: &RawFlags) -> UtilityFlags {
         db: raw.db.clone(),
         now: raw.now,
         format: raw.format.unwrap_or(OutputFormat::Json),
+        view: raw.view.unwrap_or(NodeView::Rows),
     }
+}
+
+fn no_extra_flags(raw: &RawFlags) -> bool {
+    raw.view.is_none() && raw.depends_on.is_empty() && raw.done_kind.is_empty()
 }
 
 fn no_command_flags(raw: &RawFlags) -> bool {
@@ -1408,6 +1497,17 @@ fn no_command_flags(raw: &RawFlags) -> bool {
         && raw.none_of.is_empty()
         && raw.limit.is_none()
         && no_edge_claim_event_flags(raw)
+        && no_extra_flags(raw)
+}
+
+fn no_view_command_flags(raw: &RawFlags) -> bool {
+    raw.value.is_none()
+        && raw.all_of.is_empty()
+        && raw.none_of.is_empty()
+        && raw.limit.is_none()
+        && no_edge_claim_event_flags(raw)
+        && raw.depends_on.is_empty()
+        && raw.done_kind.is_empty()
 }
 
 fn no_edge_claim_event_flags(raw: &RawFlags) -> bool {
@@ -1459,9 +1559,10 @@ fn parse_node(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) ->
     match action {
         "record" => parse_node_record(pos, &raw),
         "retire" => parse_node_simple(pos, &raw, CliCmd::NodeRetire),
-        "get" => parse_node_simple(pos, &raw, CliCmd::NodeGet),
+        "get" => parse_node_get(pos, &raw),
         "list" => parse_node_filter(pos, &raw, CliCmd::NodeList),
         "unclaimed" => parse_node_filter(pos, &raw, CliCmd::NodeUnclaimed),
+        "ready" => parse_node_ready(pos, &raw),
         "history" => parse_node_simple(pos, &raw, CliCmd::NodeHistory),
         _ => None,
     }
@@ -1487,6 +1588,35 @@ fn node_record_flags_ok(raw: &RawFlags) -> bool {
         && raw.none_of.is_empty()
         && raw.limit.is_none()
         && no_edge_claim_event_flags(raw)
+        && no_extra_flags(raw)
+}
+
+fn parse_node_get(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
+    let [nid] = pos else {
+        return None;
+    };
+    if !no_view_command_flags(raw) {
+        return None;
+    }
+    Some(CliCmd::NodeGet(nid.clone(), utility_of(raw)))
+}
+
+fn parse_node_ready(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
+    if !pos.is_empty() || !node_ready_flags_ok(raw) {
+        return None;
+    }
+    Some(CliCmd::NodeReady(
+        raw.all_of.clone(),
+        raw.none_of.clone(),
+        raw.depends_on.clone(),
+        raw.done_kind.clone(),
+        raw.limit.unwrap_or(DEFAULT_LIMIT),
+        utility_of(raw),
+    ))
+}
+
+fn node_ready_flags_ok(raw: &RawFlags) -> bool {
+    raw.value.is_none() && no_edge_claim_event_flags(raw)
 }
 
 fn parse_node_simple(
@@ -1520,7 +1650,10 @@ fn parse_node_filter(
 }
 
 fn node_filter_flags_ok(raw: &RawFlags) -> bool {
-    raw.value.is_none() && no_edge_claim_event_flags(raw)
+    raw.value.is_none()
+        && no_edge_claim_event_flags(raw)
+        && raw.depends_on.is_empty()
+        && raw.done_kind.is_empty()
 }
 
 fn parse_edge(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) -> Option<CliCmd> {
@@ -1592,6 +1725,7 @@ fn edge_list_flags_ok(raw: &RawFlags) -> bool {
         && raw.ttl.is_none()
         && raw.claim_id.is_none()
         && raw.after.is_none()
+        && no_extra_flags(raw)
 }
 
 fn edge_dir(raw: &RawFlags) -> Option<EdgeDir> {
@@ -1668,6 +1802,7 @@ fn claim_expiry_flags_ok(raw: &RawFlags) -> bool {
         && raw.from_node.is_none()
         && raw.to_node.is_none()
         && raw.after.is_none()
+        && no_extra_flags(raw)
 }
 
 fn parse_claim_list(pos: &[String], raw: &RawFlags) -> Option<CliCmd> {
@@ -1706,6 +1841,7 @@ fn event_list_flags_ok(raw: &RawFlags) -> bool {
         && raw.expires_at.is_none()
         && raw.ttl.is_none()
         && raw.claim_id.is_none()
+        && no_extra_flags(raw)
 }
 
 fn parsed_for(
@@ -1756,6 +1892,7 @@ fn is_help_leaf(space: &str, action: &str) -> bool {
             | ("node", "get")
             | ("node", "list")
             | ("node", "unclaimed")
+            | ("node", "ready")
             | ("node", "history")
             | ("edge", "record")
             | ("edge", "retire")
@@ -1775,6 +1912,9 @@ fn help_topic_of(pos: &[String]) -> Option<HelpTopic> {
     match pos {
         [] => Some(HelpTopic::Root),
         [init] if init == "init" => Some(HelpTopic::Leaf("store".to_string(), "init".to_string())),
+        [ready] if ready == "ready" => {
+            Some(HelpTopic::Leaf("node".to_string(), "ready".to_string()))
+        }
         [space] if is_help_space(space) => Some(HelpTopic::Space(space.clone())),
         [space, action] if is_help_leaf(space, action) => {
             Some(HelpTopic::Leaf(space.clone(), action.clone()))
@@ -1861,6 +2001,10 @@ fn parse_main(argv: &[String]) -> Option<Parsed> {
             let (pos, flags) = take_positionals(more);
             parse_store("init", &pos, &flags, raw0).map(Parsed::Command)
         }
+        [ready, more @ ..] if ready == "ready" => {
+            let (pos, flags) = take_positionals(more);
+            parse_node("ready", &pos, &flags, raw0).map(Parsed::Command)
+        }
         [space, action, more @ ..] => parse_command(space, action, more, raw0).map(Parsed::Command),
         _ => None,
     }
@@ -1932,6 +2076,7 @@ fn flag_dup(name: &str, raw: &RawFlags) -> bool {
         "--ttl" => raw.ttl.is_some(),
         "--claim-id" => raw.claim_id.is_some(),
         "--after" => raw.after.is_some(),
+        "--view" => raw.view.is_some(),
         _ => false,
     }
 }
@@ -1991,6 +2136,8 @@ fn first_disallowed(space: &str, action: &str, raw: &RawFlags) -> Option<String>
     match (space, action) {
         ("node", "record") => first_disallowed_record(raw),
         ("node", "list") | ("node", "unclaimed") => first_disallowed_node_list(raw),
+        ("node", "ready") => first_disallowed_node_ready(raw),
+        ("node", "get") => first_disallowed_node_get(raw),
         ("edge", "list") => first_disallowed_edge_list(raw),
         ("claim", "acquire") | ("claim", "transfer") => first_disallowed_claim(raw),
         ("event", "list") => first_disallowed_event(raw),
@@ -2006,8 +2153,34 @@ fn first_disallowed_record(raw: &RawFlags) -> Option<String> {
     } else if raw.limit.is_some() {
         Some("--limit".to_string())
     } else {
-        first_edge_claim_event(raw)
+        first_edge_claim_event_extra(raw)
     }
+}
+
+fn first_extra_flags(raw: &RawFlags) -> Option<String> {
+    if raw.view.is_some() {
+        Some("--view".to_string())
+    } else if !raw.depends_on.is_empty() {
+        Some("--depends-on".to_string())
+    } else if !raw.done_kind.is_empty() {
+        Some("--done-kind".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_ready_flags(raw: &RawFlags) -> Option<String> {
+    if !raw.depends_on.is_empty() {
+        Some("--depends-on".to_string())
+    } else if !raw.done_kind.is_empty() {
+        Some("--done-kind".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_edge_claim_event_extra(raw: &RawFlags) -> Option<String> {
+    first_edge_claim_event(raw).or_else(|| first_extra_flags(raw))
 }
 
 fn first_edge_claim_event(raw: &RawFlags) -> Option<String> {
@@ -2032,7 +2205,29 @@ fn first_disallowed_node_list(raw: &RawFlags) -> Option<String> {
     if raw.value.is_some() {
         Some("--value".to_string())
     } else {
+        first_edge_claim_event(raw).or_else(|| first_ready_flags(raw))
+    }
+}
+
+fn first_disallowed_node_ready(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else {
         first_edge_claim_event(raw)
+    }
+}
+
+fn first_disallowed_node_get(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else if !raw.all_of.is_empty() {
+        Some("--all-of".to_string())
+    } else if !raw.none_of.is_empty() {
+        Some("--none-of".to_string())
+    } else if raw.limit.is_some() {
+        Some("--limit".to_string())
+    } else {
+        first_edge_claim_event(raw).or_else(|| first_ready_flags(raw))
     }
 }
 
@@ -2054,7 +2249,7 @@ fn first_disallowed_edge_list(raw: &RawFlags) -> Option<String> {
     } else if raw.after.is_some() {
         Some("--after".to_string())
     } else {
-        None
+        first_extra_flags(raw)
     }
 }
 
@@ -2074,7 +2269,7 @@ fn first_disallowed_claim(raw: &RawFlags) -> Option<String> {
     } else if raw.after.is_some() {
         Some("--after".to_string())
     } else {
-        None
+        first_extra_flags(raw)
     }
 }
 
@@ -2096,7 +2291,7 @@ fn first_disallowed_event(raw: &RawFlags) -> Option<String> {
     } else if raw.claim_id.is_some() {
         Some("--claim-id".to_string())
     } else {
-        None
+        first_extra_flags(raw)
     }
 }
 
@@ -2110,7 +2305,7 @@ fn first_disallowed_plain(raw: &RawFlags) -> Option<String> {
     } else if raw.limit.is_some() {
         Some("--limit".to_string())
     } else {
-        first_edge_claim_event(raw)
+        first_edge_claim_event_extra(raw)
     }
 }
 
@@ -2179,6 +2374,7 @@ fn diagnose_shape(rest: &[String], raw0: RawFlags) -> UsageReason {
     match rest {
         [] => UsageReason::MissingCommand,
         [tok, more @ ..] if tok == "init" => diagnose_leaf("store", "init", more, raw0),
+        [tok, more @ ..] if tok == "ready" => diagnose_leaf("node", "ready", more, raw0),
         [tok, ..] if is_flag(tok) => match diagnose_flags(rest, raw0) {
             Err(reason) => reason,
             Ok(_) => UsageReason::MissingCommand,
@@ -2204,6 +2400,7 @@ fn diagnose_help_pos(pos: &[String]) -> UsageReason {
     match pos {
         [] => UsageReason::MissingCommand,
         [init] if init == "init" => UsageReason::MissingCommand,
+        [ready] if ready == "ready" => UsageReason::MissingCommand,
         [space] if is_help_space(space) => UsageReason::MissingCommand,
         [space] => UsageReason::UnknownCommand(space.clone()),
         [space, action] if is_help_leaf(space, action) => UsageReason::MissingCommand,
@@ -2366,6 +2563,7 @@ impl CliCmd {
             Self::NodeRecord(_, _, _, u)
             | Self::NodeList(_, _, _, u)
             | Self::NodeUnclaimed(_, _, _, u)
+            | Self::NodeReady(_, _, _, _, _, u)
             | Self::EdgeRetire(_, _, _, u)
             | Self::EventList(_, _, u) => u,
             Self::EdgeRecord(_, _, _, _, u)
@@ -2384,6 +2582,7 @@ impl CliCmd {
             | Self::NodeGet(_, _)
             | Self::NodeList(_, _, _, _)
             | Self::NodeUnclaimed(_, _, _, _)
+            | Self::NodeReady(_, _, _, _, _, _)
             | Self::NodeHistory(_, _) => "node",
             Self::EdgeRecord(_, _, _, _, _)
             | Self::EdgeRetire(_, _, _, _)
@@ -2413,6 +2612,7 @@ impl CliCmd {
             Self::NodeRecord(_, _, _, _) | Self::EdgeRecord(_, _, _, _, _) => "record",
             Self::NodeGet(_, _) | Self::EdgeGet(_, _) | Self::ClaimGet(_, _) => "get",
             Self::NodeUnclaimed(_, _, _, _) => "unclaimed",
+            Self::NodeReady(_, _, _, _, _, _) => "ready",
             Self::NodeHistory(_, _) | Self::ClaimHistory(_, _) => "history",
             Self::ClaimAcquire(_, _, _, _, _) => "acquire",
             Self::ClaimTransfer(_, _, _, _, _) => "transfer",
@@ -2427,6 +2627,7 @@ impl CliCmd {
                 | Self::NodeGet(_, _)
                 | Self::NodeList(_, _, _, _)
                 | Self::NodeUnclaimed(_, _, _, _)
+                | Self::NodeReady(_, _, _, _, _, _)
                 | Self::NodeHistory(_, _)
                 | Self::EdgeGet(_, _)
                 | Self::EdgeList(_, _)
@@ -2726,6 +2927,7 @@ fn root_help_lines() -> Vec<String> {
     let mut lines: Vec<String> = [
         "flygraph",
         "init",
+        "ready",
         "store init",
         "store clock",
         "vocab list",
@@ -2736,6 +2938,7 @@ fn root_help_lines() -> Vec<String> {
         "node get <node_id>",
         "node list",
         "node unclaimed",
+        "node ready",
         "node history <node_id>",
         "edge record <edge_id> <src_node_id> <dst_node_id> <kind>",
         "edge retire <edge_id> <src_node_id> <dst_node_id>",
@@ -2768,6 +2971,7 @@ fn space_help_lines(space: &str) -> Vec<String> {
             "get <node_id>",
             "list",
             "unclaimed",
+            "ready",
             "history <node_id>",
         ],
         "edge" => vec![
@@ -2806,6 +3010,7 @@ fn leaf_usage_line(space: &str, action: &str) -> String {
         ("node", "get") => "node get <node_id>".to_string(),
         ("node", "list") => "node list".to_string(),
         ("node", "unclaimed") => "node unclaimed".to_string(),
+        ("node", "ready") => "node ready".to_string(),
         ("node", "history") => "node history <node_id>".to_string(),
         ("edge", "record") => {
             "edge record <edge_id> <src_node_id> <dst_node_id> <kind>".to_string()
@@ -2827,10 +3032,20 @@ fn leaf_usage_line(space: &str, action: &str) -> String {
 fn leaf_flag_lines(space: &str, action: &str) -> Vec<String> {
     let flags: &[&str] = match (space, action) {
         ("node", "record") => &["--value <string>"],
+        ("node", "get") => &["--view rows|nodes default rows"],
         ("node", "list") | ("node", "unclaimed") => &[
             "--all-of <kind>",
             "--none-of <kind>",
             "--limit <nat> default 4294967295",
+            "--view rows|nodes default rows",
+        ],
+        ("node", "ready") => &[
+            "--depends-on <edge_kind>",
+            "--done-kind <kind>",
+            "--all-of <kind>",
+            "--none-of <kind>",
+            "--limit <nat> default 4294967295",
+            "--view rows|nodes default rows",
         ],
         ("edge", "list") => &["--from <node_id>", "--to <node_id>"],
         ("claim", "acquire") | ("claim", "transfer") => &[
@@ -2979,13 +3194,20 @@ fn exec_read(s: &CoreState, now: i64, cmd: &CliCmd) -> String {
     match cmd {
         CliCmd::StoreClock(u) => render_store_clock(s, u.format),
         CliCmd::VocabList(u) => render_vocab_list(s, u.format),
-        CliCmd::NodeGet(nid, u) => render_node_rows(s.node_by_id(nid), u.format),
+        CliCmd::NodeGet(nid, u) => render_node_rows(s.node_by_id(nid), u.format, u.view),
         CliCmd::NodeList(all_of, none_of, limit, u) => {
-            render_node_rows(node_list_rows(s, all_of, none_of, *limit), u.format)
+            render_node_rows(node_list_rows(s, all_of, none_of, *limit), u.format, u.view)
         }
-        CliCmd::NodeUnclaimed(all_of, none_of, limit, u) => {
-            render_node_rows(s.unclaimed_nodes(all_of, none_of, now, *limit), u.format)
-        }
+        CliCmd::NodeUnclaimed(all_of, none_of, limit, u) => render_node_rows(
+            s.unclaimed_nodes(all_of, none_of, now, *limit),
+            u.format,
+            u.view,
+        ),
+        CliCmd::NodeReady(all_of, none_of, depends_on, done_kind, limit, u) => render_node_rows(
+            s.ready_nodes(all_of, none_of, depends_on, done_kind, now, *limit),
+            u.format,
+            u.view,
+        ),
         CliCmd::NodeHistory(nid, u) => render_node_history(s, nid, u.format),
         CliCmd::EdgeGet(eid, u) => render_edge_get(s, eid, u.format),
         CliCmd::EdgeList(dir, u) => render_edge_rows(edge_list_rows(s, dir), u.format),
@@ -3039,9 +3261,48 @@ fn node_list_rows(
     }
 }
 
-fn render_node_rows(rows: Vec<NodeRow>, fmt: OutputFormat) -> String {
+fn render_kind_json(r: &NodeRow) -> String {
+    format!(
+        "{{\"event_id\":{},\"kind\":{},\"value\":{}}}",
+        r.event_id,
+        json_escape(&r.kind),
+        json_opt_string(&r.value)
+    )
+}
+
+fn group_node_rows(rows: &[NodeRow]) -> Vec<(String, Vec<NodeRow>)> {
+    let mut groups: Vec<(String, Vec<NodeRow>)> = Vec::new();
+    let mut ids = Vec::new();
+    for row in rows {
+        if !ids.iter().any(|id| id == &row.node_id) {
+            ids.push(row.node_id.clone());
+        }
+    }
+    for nid in ids {
+        let grouped: Vec<NodeRow> = rows.iter().filter(|r| r.node_id == nid).cloned().collect();
+        groups.push((nid, grouped));
+    }
+    groups
+}
+
+fn render_node_group_json(group: &(String, Vec<NodeRow>)) -> String {
+    let kinds: Vec<String> = group.1.iter().map(render_kind_json).collect();
+    format!(
+        "{{\"node_id\":{},\"kinds\":{}}}",
+        json_escape(&group.0),
+        json_array(&kinds)
+    )
+}
+
+fn render_node_rows(rows: Vec<NodeRow>, fmt: OutputFormat, view: NodeView) -> String {
     let text: Vec<String> = rows.iter().map(render_node_text).collect();
-    let json: Vec<String> = rows.iter().map(render_node_json).collect();
+    let json: Vec<String> = match (fmt, view) {
+        (OutputFormat::Json, NodeView::Nodes) => group_node_rows(&rows)
+            .iter()
+            .map(render_node_group_json)
+            .collect(),
+        _ => rows.iter().map(render_node_json).collect(),
+    };
     format_lines(fmt, &text, &json)
 }
 

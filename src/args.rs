@@ -1,4 +1,4 @@
-use crate::format::OutputFormat;
+use crate::format::{NodeView, OutputFormat};
 
 pub const DEFAULT_DB_PATH: &str = ".flygraph/flygraph.db";
 pub const DEFAULT_LIMIT: u64 = 4294967295;
@@ -11,6 +11,7 @@ pub struct UtilityFlags {
     pub db: Option<String>,
     pub now: Option<i64>,
     pub format: OutputFormat,
+    pub view: NodeView,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +39,14 @@ pub enum CliCmd {
     NodeGet(String, UtilityFlags),
     NodeList(Vec<String>, Vec<String>, u64, UtilityFlags),
     NodeUnclaimed(Vec<String>, Vec<String>, u64, UtilityFlags),
+    NodeReady(
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        u64,
+        UtilityFlags,
+    ),
     NodeHistory(String, UtilityFlags),
     EdgeRecord(String, String, String, String, UtilityFlags),
     EdgeRetire(String, String, String, UtilityFlags),
@@ -81,6 +90,9 @@ struct RawFlags {
     ttl: Option<i64>,
     claim_id: Option<String>,
     after: Option<u64>,
+    view: Option<NodeView>,
+    depends_on: Vec<String>,
+    done_kind: Vec<String>,
 }
 
 impl RawFlags {
@@ -99,6 +111,9 @@ impl RawFlags {
             ttl: None,
             claim_id: None,
             after: None,
+            view: None,
+            depends_on: Vec::new(),
+            done_kind: Vec::new(),
         }
     }
 }
@@ -119,6 +134,7 @@ impl CliCmd {
             Self::NodeRecord(_, _, _, u)
             | Self::NodeList(_, _, _, u)
             | Self::NodeUnclaimed(_, _, _, u)
+            | Self::NodeReady(_, _, _, _, _, u)
             | Self::EdgeRetire(_, _, _, u)
             | Self::EventList(_, _, u) => u,
             Self::EdgeRecord(_, _, _, _, u)
@@ -153,6 +169,7 @@ fn is_help_leaf(space: &str, action: &str) -> bool {
             | ("node", "get")
             | ("node", "list")
             | ("node", "unclaimed")
+            | ("node", "ready")
             | ("node", "history")
             | ("edge", "record")
             | ("edge", "retire")
@@ -172,6 +189,9 @@ fn help_topic_of(pos: &[String]) -> Option<HelpTopic> {
     match pos {
         [] => Some(HelpTopic::Root),
         [init] if init == "init" => Some(HelpTopic::Leaf("store".to_string(), "init".to_string())),
+        [ready] if ready == "ready" => {
+            Some(HelpTopic::Leaf("node".to_string(), "ready".to_string()))
+        }
         [space] if is_help_space(space) => Some(HelpTopic::Space(space.clone())),
         [space, action] if is_help_leaf(space, action) => {
             Some(HelpTopic::Leaf(space.clone(), action.clone()))
@@ -330,6 +350,10 @@ fn parse_main(argv: &[String]) -> Option<Parsed> {
             let (pos, flags) = take_positionals(more);
             parse_store("init", &pos, &flags, raw0).map(Parsed::Command)
         }
+        [ready, more @ ..] if ready == "ready" => {
+            let (pos, flags) = take_positionals(more);
+            parse_node("ready", &pos, &flags, raw0).map(Parsed::Command)
+        }
         [space, action, more @ ..] => parse_command(space, action, more, raw0).map(Parsed::Command),
         _ => None,
     }
@@ -391,9 +415,10 @@ fn parse_node(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) ->
     match action {
         "record" => parse_node_record(pos, &raw, u),
         "retire" => parse_node_one(pos, &raw, u, CliCmd::NodeRetire),
-        "get" => parse_node_one(pos, &raw, u, CliCmd::NodeGet),
+        "get" => parse_node_get(pos, &raw, u),
         "list" => parse_node_list(pos, &raw, u, false),
         "unclaimed" => parse_node_list(pos, &raw, u, true),
+        "ready" => parse_node_ready(pos, &raw, u),
         "history" => parse_node_one(pos, &raw, u, CliCmd::NodeHistory),
         _ => None,
     }
@@ -424,6 +449,31 @@ fn node_record_flags_ok(raw: &RawFlags) -> bool {
         && raw.ttl.is_none()
         && raw.claim_id.is_none()
         && raw.after.is_none()
+        && no_extra_flags(raw)
+}
+
+fn parse_node_get(pos: &[String], raw: &RawFlags, u: UtilityFlags) -> Option<CliCmd> {
+    let [nid] = pos else {
+        return None;
+    };
+    if !no_view_command_flags(raw) {
+        return None;
+    }
+    Some(CliCmd::NodeGet(nid.clone(), u))
+}
+
+fn parse_node_ready(pos: &[String], raw: &RawFlags, u: UtilityFlags) -> Option<CliCmd> {
+    if !pos.is_empty() || !node_ready_flags_ok(raw) {
+        return None;
+    }
+    Some(CliCmd::NodeReady(
+        raw.all_of.clone(),
+        raw.none_of.clone(),
+        raw.depends_on.clone(),
+        raw.done_kind.clone(),
+        raw.limit.unwrap_or(DEFAULT_LIMIT),
+        u,
+    ))
 }
 
 fn parse_node_one(
@@ -469,6 +519,18 @@ fn parse_node_list(
 }
 
 fn node_list_flags_ok(raw: &RawFlags) -> bool {
+    raw.value.is_none()
+        && raw.from_node.is_none()
+        && raw.to_node.is_none()
+        && raw.expires_at.is_none()
+        && raw.ttl.is_none()
+        && raw.claim_id.is_none()
+        && raw.after.is_none()
+        && raw.depends_on.is_empty()
+        && raw.done_kind.is_empty()
+}
+
+fn node_ready_flags_ok(raw: &RawFlags) -> bool {
     raw.value.is_none()
         && raw.from_node.is_none()
         && raw.to_node.is_none()
@@ -547,6 +609,7 @@ fn edge_list_flags_ok(raw: &RawFlags) -> bool {
         && raw.ttl.is_none()
         && raw.claim_id.is_none()
         && raw.after.is_none()
+        && no_extra_flags(raw)
 }
 
 fn parse_claim(action: &str, pos: &[String], flags: &[String], raw0: RawFlags) -> Option<CliCmd> {
@@ -615,6 +678,7 @@ fn claim_expiry_flags_ok(raw: &RawFlags) -> bool {
         && raw.from_node.is_none()
         && raw.to_node.is_none()
         && raw.after.is_none()
+        && no_extra_flags(raw)
 }
 
 fn parse_claim_list(pos: &[String], raw: &RawFlags, u: UtilityFlags) -> Option<CliCmd> {
@@ -645,6 +709,7 @@ fn event_list_flags_ok(raw: &RawFlags) -> bool {
         && raw.expires_at.is_none()
         && raw.ttl.is_none()
         && raw.claim_id.is_none()
+        && no_extra_flags(raw)
 }
 
 fn parse_flag_list(flags: &[String]) -> Option<RawFlags> {
@@ -751,6 +816,18 @@ fn apply_node_flag(flag: &str, value: &str, raw: &mut RawFlags) -> Option<bool> 
         }
         "--to" => {
             set_to(value, raw)?;
+            Some(true)
+        }
+        "--view" => {
+            set_view(value, raw)?;
+            Some(true)
+        }
+        "--depends-on" => {
+            push_kind(value, &mut raw.depends_on)?;
+            Some(true)
+        }
+        "--done-kind" => {
+            push_kind(value, &mut raw.done_kind)?;
             Some(true)
         }
         _ => Some(false),
@@ -871,6 +948,22 @@ fn parse_format(s: &str) -> Option<OutputFormat> {
     }
 }
 
+fn parse_view(s: &str) -> Option<NodeView> {
+    if s == "rows" {
+        Some(NodeView::Rows)
+    } else if s == "nodes" {
+        Some(NodeView::Nodes)
+    } else {
+        None
+    }
+}
+
+fn set_view(value: &str, raw: &mut RawFlags) -> Option<()> {
+    let view = parse_view(value)?;
+    raw.view = set_once(&raw.view, view)?;
+    Some(())
+}
+
 fn set_once<T: Clone>(cur: &Option<T>, v: T) -> Option<Option<T>> {
     match cur {
         None => Some(Some(v)),
@@ -883,7 +976,22 @@ fn utility_of(raw: &RawFlags) -> UtilityFlags {
         db: raw.db.clone(),
         now: raw.now,
         format: raw.format.unwrap_or(OutputFormat::Json),
+        view: raw.view.unwrap_or(NodeView::Rows),
     }
+}
+
+fn no_extra_flags(raw: &RawFlags) -> bool {
+    raw.view.is_none() && raw.depends_on.is_empty() && raw.done_kind.is_empty()
+}
+
+fn no_view_command_flags(raw: &RawFlags) -> bool {
+    raw.value.is_none()
+        && raw.all_of.is_empty()
+        && raw.none_of.is_empty()
+        && raw.limit.is_none()
+        && no_edge_claim_event_flags(raw)
+        && raw.depends_on.is_empty()
+        && raw.done_kind.is_empty()
 }
 
 fn no_command_flags(raw: &RawFlags) -> bool {
@@ -892,6 +1000,7 @@ fn no_command_flags(raw: &RawFlags) -> bool {
         && raw.none_of.is_empty()
         && raw.limit.is_none()
         && no_edge_claim_event_flags(raw)
+        && no_extra_flags(raw)
 }
 
 fn no_edge_claim_event_flags(raw: &RawFlags) -> bool {
@@ -960,6 +1069,9 @@ fn is_known_flag(name: &str) -> bool {
         || name == "--ttl"
         || name == "--claim-id"
         || name == "--after"
+        || name == "--view"
+        || name == "--depends-on"
+        || name == "--done-kind"
 }
 
 pub fn is_uuid(s: &str) -> bool {
@@ -1147,6 +1259,7 @@ fn flag_dup(name: &str, raw: &RawFlags) -> bool {
         "--ttl" => raw.ttl.is_some(),
         "--claim-id" => raw.claim_id.is_some(),
         "--after" => raw.after.is_some(),
+        "--view" => raw.view.is_some(),
         _ => false,
     }
 }
@@ -1206,6 +1319,8 @@ fn first_disallowed(space: &str, action: &str, raw: &RawFlags) -> Option<String>
     match (space, action) {
         ("node", "record") => first_disallowed_record(raw),
         ("node", "list") | ("node", "unclaimed") => first_disallowed_node_list(raw),
+        ("node", "ready") => first_disallowed_node_ready(raw),
+        ("node", "get") => first_disallowed_node_get(raw),
         ("edge", "list") => first_disallowed_edge_list(raw),
         ("claim", "acquire") | ("claim", "transfer") => first_disallowed_claim(raw),
         ("event", "list") => first_disallowed_event(raw),
@@ -1221,8 +1336,34 @@ fn first_disallowed_record(raw: &RawFlags) -> Option<String> {
     } else if raw.limit.is_some() {
         Some("--limit".to_string())
     } else {
-        first_edge_claim_event(raw)
+        first_edge_claim_event_extra(raw)
     }
+}
+
+fn first_extra_flags(raw: &RawFlags) -> Option<String> {
+    if raw.view.is_some() {
+        Some("--view".to_string())
+    } else if !raw.depends_on.is_empty() {
+        Some("--depends-on".to_string())
+    } else if !raw.done_kind.is_empty() {
+        Some("--done-kind".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_ready_flags(raw: &RawFlags) -> Option<String> {
+    if !raw.depends_on.is_empty() {
+        Some("--depends-on".to_string())
+    } else if !raw.done_kind.is_empty() {
+        Some("--done-kind".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_edge_claim_event_extra(raw: &RawFlags) -> Option<String> {
+    first_edge_claim_event(raw).or_else(|| first_extra_flags(raw))
 }
 
 fn first_edge_claim_event(raw: &RawFlags) -> Option<String> {
@@ -1247,7 +1388,29 @@ fn first_disallowed_node_list(raw: &RawFlags) -> Option<String> {
     if raw.value.is_some() {
         Some("--value".to_string())
     } else {
+        first_edge_claim_event(raw).or_else(|| first_ready_flags(raw))
+    }
+}
+
+fn first_disallowed_node_ready(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else {
         first_edge_claim_event(raw)
+    }
+}
+
+fn first_disallowed_node_get(raw: &RawFlags) -> Option<String> {
+    if raw.value.is_some() {
+        Some("--value".to_string())
+    } else if !raw.all_of.is_empty() {
+        Some("--all-of".to_string())
+    } else if !raw.none_of.is_empty() {
+        Some("--none-of".to_string())
+    } else if raw.limit.is_some() {
+        Some("--limit".to_string())
+    } else {
+        first_edge_claim_event(raw).or_else(|| first_ready_flags(raw))
     }
 }
 
@@ -1269,7 +1432,7 @@ fn first_disallowed_edge_list(raw: &RawFlags) -> Option<String> {
     } else if raw.after.is_some() {
         Some("--after".to_string())
     } else {
-        None
+        first_extra_flags(raw)
     }
 }
 
@@ -1289,7 +1452,7 @@ fn first_disallowed_claim(raw: &RawFlags) -> Option<String> {
     } else if raw.after.is_some() {
         Some("--after".to_string())
     } else {
-        None
+        first_extra_flags(raw)
     }
 }
 
@@ -1311,7 +1474,7 @@ fn first_disallowed_event(raw: &RawFlags) -> Option<String> {
     } else if raw.claim_id.is_some() {
         Some("--claim-id".to_string())
     } else {
-        None
+        first_extra_flags(raw)
     }
 }
 
@@ -1325,7 +1488,7 @@ fn first_disallowed_plain(raw: &RawFlags) -> Option<String> {
     } else if raw.limit.is_some() {
         Some("--limit".to_string())
     } else {
-        first_edge_claim_event(raw)
+        first_edge_claim_event_extra(raw)
     }
 }
 
@@ -1394,6 +1557,7 @@ fn diagnose_shape(rest: &[String], raw0: RawFlags) -> UsageReason {
     match rest {
         [] => UsageReason::MissingCommand,
         [tok, more @ ..] if tok == "init" => diagnose_leaf("store", "init", more, raw0),
+        [tok, more @ ..] if tok == "ready" => diagnose_leaf("node", "ready", more, raw0),
         [tok, ..] if is_flag(tok) => match diagnose_flags(rest, raw0) {
             Err(reason) => reason,
             Ok(_) => UsageReason::MissingCommand,
@@ -1419,6 +1583,7 @@ fn diagnose_help_pos(pos: &[String]) -> UsageReason {
     match pos {
         [] => UsageReason::MissingCommand,
         [init] if init == "init" => UsageReason::MissingCommand,
+        [ready] if ready == "ready" => UsageReason::MissingCommand,
         [space] if is_help_space(space) => UsageReason::MissingCommand,
         [space] => UsageReason::UnknownCommand(space.clone()),
         [space, action] if is_help_leaf(space, action) => UsageReason::MissingCommand,
