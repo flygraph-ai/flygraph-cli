@@ -1,6 +1,6 @@
 ---
 name: flygraph
-description: Store and query a local, append-only event-sourced graph with the flygraph CLI. Use when an agent must track tasks or work items as nodes, record dependencies as edges, find ready unclaimed work, lease nodes with claims, or read the event history of a local SQLite store.
+description: Store and query a local, append-only event-sourced graph with the flygraph CLI. Use when an agent must model entities as nodes and relationships as edges, for example tasks, services, concepts, or dependencies, find ready unclaimed work, lease nodes with claims, or read the event history of a local SQLite store.
 license: MIT
 compatibility: Requires the flygraph binary (version 0.2.0 or later) on PATH and a writable local directory for the SQLite store. Works on macOS, Linux, and Windows.
 ---
@@ -9,12 +9,29 @@ compatibility: Requires the flygraph binary (version 0.2.0 or later) on PATH and
 
 `flygraph` is a command-line interface to a local, append-only event-sourced graph in SQLite. It needs no server. Every command is one process: it opens the store, does one operation, writes the result, and exits.
 
+## Install / Bootstrap
+
+If `flygraph` is not on PATH, install it without `sudo`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/flygraph-ai/flygraph-cli/main/install.sh | sh
+```
+
+The script installs `flygraph` in `~/.local/bin`. Set `FLYGRAPH_INSTALL_DIR` to install it in a different directory, for example `FLYGRAPH_INSTALL_DIR="$HOME/bin"`. If the install directory is not on PATH, add it:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Then run `flygraph --version`. It prints `flygraph <version>`. The script supports macOS and Linux.
+
 ## Setup
 
 1. Check that the binary exists: `flygraph --version` prints `flygraph <version>`.
 2. Create the store once: `flygraph init`. This writes `.flygraph/flygraph.db` in the current directory.
 3. Select another store with `--db <path>` or the `FLYGRAPH_DB` environment variable. `--db` wins over `FLYGRAPH_DB`, and `FLYGRAPH_DB` wins over the default path.
 4. Keep the store on a local disk, not on a network file system.
+5. Do not check `.flygraph/` into version control; for example, add `.flygraph/` to `.gitignore`. The directory holds the local SQLite store and its WAL sidecar files. If you select another store with `--db <path>` or `FLYGRAPH_DB`, do not check that store file into version control.
 
 Run `flygraph --help` for the command list. Run `flygraph <space> <action> --help` for the flags of one command.
 
@@ -61,6 +78,64 @@ Reads of a missing node, edge, or claim exit `0`. List reads such as `node get` 
 | `flygraph event list [--after <nat>] [--limit <nat>]` | Read the event log |
 
 Global flags: `--db <path>`, `--now <i64>`, `--format text|json`. Write a flag as `--flag value` or `--flag=value`.
+
+## Vocabulary
+
+The vocabulary is the set of kinds that a node or an edge can use. A kind is a label that you choose. Nodes and edges share one vocabulary. Flygraph does not define node types, relation types, or property keys of its own, so the vocabulary is your schema.
+
+- Add a kind before a node or an edge uses it: `flygraph vocab add <kind>`. A write with a kind that is not in the active vocabulary exits `5` with `kind unknown or retired`.
+- List the active kinds: `flygraph vocab list` prints `{"version":<n>,"kinds":[...]}`.
+- Retire a kind that you no longer use: `flygraph vocab retire <kind>`. Rows that already carry the kind stay readable and still match `--all-of` and `--none-of`, but a new write of that kind exits `5`. You cannot add a retired kind again.
+
+A new store holds only the two seed kinds, `flygraph:retired` and `flygraph:lease`. The prefix `flygraph:` is reserved: `vocab add` rejects a name with this prefix, and you cannot retire a seed kind.
+
+- `flygraph:retired` marks a retired node or edge. `node retire` and `edge retire` record it.
+- `flygraph:lease` is for claims. A node or an edge cannot use it as a label.
+
+A node can carry more than one kind. Each kind on a node holds one optional text value, set with `node record <node_id> <kind> --value <string>`, and the latest write for a kind wins. Use a kind with a value as a named attribute, for example `owner` with the value `team-payments`. An edge has one kind, which names the relation.
+
+Choose a small, consistent vocabulary and write it down before you build the graph. Use the same spelling every time, because `--all-of`, `--none-of`, `--depends-on`, and `--done-kind` match the kind exactly. A prefix such as `kb:` is a convention that groups the kinds of one domain. The store accepts any other string as a kind, so prefer short, lowercase names without spaces. The bare word `retired` is an ordinary kind and does not retire anything.
+
+## Planning and Building a Graph
+
+Flygraph is a general-purpose graph, not only a work graph. Use it for a knowledge graph, a map of services and systems, a dependency graph, a research or entity graph, or a release or workflow graph. Claims and `ready` are optional tools for coordination between agents.
+
+1. Define the vocabulary first. List the node kinds, the edge kinds, and the kinds that carry a value. Decide if agents must coordinate with `ready` or claims. Add each kind with `flygraph vocab add <kind>`.
+2. Choose stable, readable node IDs, for example `svc/api` or `concept/graph`. A node starts when you record its first kind with `node record <node_id> <kind>`. Record more kinds on the same node ID to add labels or attributes.
+3. Model each relationship as a directed edge with `edge record <edge_id> <src_node_id> <dst_node_id> <kind>`. Both endpoints must exist. Keep changing state in values: record the same kind again with a new `--value`. Retire an obsolete node with `node retire <node_id>` or an obsolete edge with `edge retire <edge_id> <src_node_id> <dst_node_id>`. Retirement is permanent. Earlier writes stay in the append-only history: read `node history <node_id>` for one node and `event list` for the full log.
+4. Query the graph with `node list --all-of <kind>`, `node get <node_id>`, `edge list --from <node_id>`, and `edge list --to <node_id>`. Use `--view nodes` to get one JSON object per node with a `kinds` array.
+
+Example: a small map of services. `svc/web` calls `svc/api`, and `svc/api` reads `db/orders`.
+
+```sh
+flygraph init
+flygraph vocab add service
+flygraph vocab add database
+flygraph vocab add owner
+flygraph vocab add calls
+flygraph vocab add reads
+flygraph node record svc/web service
+flygraph node record svc/api service
+flygraph node record db/orders database
+flygraph node record svc/api owner --value team-payments
+flygraph edge record e/web-api svc/web svc/api calls
+flygraph edge record e/api-db svc/api db/orders reads
+flygraph node list --all-of service --view nodes
+```
+
+```json
+[{"node_id":"svc/api","kinds":[{"event_id":10,"kind":"owner","value":"team-payments"},{"event_id":8,"kind":"service","value":null}]},{"node_id":"svc/web","kinds":[{"event_id":7,"kind":"service","value":null}]}]
+```
+
+```sh
+flygraph edge list --from svc/api
+```
+
+```json
+[{"event_id":12,"edge_id":"e/api-db","src_node_id":"svc/api","dst_node_id":"db/orders","kind":"reads"}]
+```
+
+To change the owner, record `owner` again with a new value. `node history svc/api` then shows both values. To remove the call from `svc/web` to `svc/api`, run `flygraph edge retire e/web-api svc/web svc/api`. After that, `edge list` no longer shows `e/web-api`, and `event list` still shows both edge events.
 
 ## Find ready work
 
