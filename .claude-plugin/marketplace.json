@@ -1,0 +1,14 @@
+{
+  "name": "flygraph",
+  "description": "Flygraph plugins for Claude Code.",
+  "owner": {
+    "name": "Joseph Kern"
+  },
+  "plugins": [
+    {
+      "name": "flygraph",
+      "source": ".",
+      "description": "Use the flygraph command-line graph store: ready work, claims, nodes, edges, and events."
+    }
+  ]
+}

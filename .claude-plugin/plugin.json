@@ -1,0 +1,12 @@
+{
+  "name": "flygraph",
+  "version": "0.2.0",
+  "description": "Use the flygraph command-line graph store: ready work, claims, nodes, edges, and events.",
+  "author": {
+    "name": "Joseph Kern"
+  },
+  "homepage": "https://github.com/flygraph-ai/flygraph-cli",
+  "repository": "https://github.com/flygraph-ai/flygraph-cli",
+  "license": "MIT",
+  "keywords": ["graph", "sqlite", "cli", "event-sourcing", "agents"]
+}
