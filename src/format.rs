@@ -2,7 +2,13 @@ use flygraph_core::{Change, ClaimRow, EdgeRow, NodeRow, Recorded};
 
 use crate::args::HelpTopic;
 
-pub const VERSION_TEXT: &str = "flygraph 0.1.1";
+pub const VERSION_TEXT: &str = "flygraph 0.2.0";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeView {
+    Rows,
+    Nodes,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputFormat {
@@ -166,6 +172,7 @@ fn root_help_lines() -> Vec<String> {
     let mut lines: Vec<String> = [
         "flygraph",
         "init",
+        "ready",
         "store init",
         "store clock",
         "vocab list",
@@ -176,6 +183,7 @@ fn root_help_lines() -> Vec<String> {
         "node get <node_id>",
         "node list",
         "node unclaimed",
+        "node ready",
         "node history <node_id>",
         "edge record <edge_id> <src_node_id> <dst_node_id> <kind>",
         "edge retire <edge_id> <src_node_id> <dst_node_id>",
@@ -208,6 +216,7 @@ fn space_help_lines(space: &str) -> Vec<String> {
             "get <node_id>",
             "list",
             "unclaimed",
+            "ready",
             "history <node_id>",
         ],
         "edge" => vec![
@@ -246,6 +255,7 @@ fn leaf_usage_line(space: &str, action: &str) -> String {
         ("node", "get") => "node get <node_id>".to_string(),
         ("node", "list") => "node list".to_string(),
         ("node", "unclaimed") => "node unclaimed".to_string(),
+        ("node", "ready") => "node ready".to_string(),
         ("node", "history") => "node history <node_id>".to_string(),
         ("edge", "record") => {
             "edge record <edge_id> <src_node_id> <dst_node_id> <kind>".to_string()
@@ -267,10 +277,20 @@ fn leaf_usage_line(space: &str, action: &str) -> String {
 fn leaf_flag_lines(space: &str, action: &str) -> Vec<String> {
     let flags: &[&str] = match (space, action) {
         ("node", "record") => &["--value <string>"],
+        ("node", "get") => &["--view rows|nodes default rows"],
         ("node", "list") | ("node", "unclaimed") => &[
             "--all-of <kind>",
             "--none-of <kind>",
             "--limit <nat> default 4294967295",
+            "--view rows|nodes default rows",
+        ],
+        ("node", "ready") => &[
+            "--depends-on <edge_kind>",
+            "--done-kind <kind>",
+            "--all-of <kind>",
+            "--none-of <kind>",
+            "--limit <nat> default 4294967295",
+            "--view rows|nodes default rows",
         ],
         ("edge", "list") => &["--from <node_id>", "--to <node_id>"],
         ("claim", "acquire") | ("claim", "transfer") => &[
@@ -401,9 +421,48 @@ pub fn render_claim_json(r: &ClaimRow) -> String {
     )
 }
 
-pub fn render_nodes(fmt: OutputFormat, rows: &[NodeRow]) -> String {
+fn render_kind_json(r: &NodeRow) -> String {
+    format!(
+        "{{\"event_id\":{},\"kind\":{},\"value\":{}}}",
+        r.event_id,
+        json_escape(&r.kind),
+        json_opt_string(&r.value)
+    )
+}
+
+fn group_node_rows(rows: &[NodeRow]) -> Vec<(String, Vec<NodeRow>)> {
+    let mut ids = Vec::new();
+    for row in rows {
+        if !ids.iter().any(|id| id == &row.node_id) {
+            ids.push(row.node_id.clone());
+        }
+    }
+    ids.into_iter()
+        .map(|nid| {
+            let grouped: Vec<NodeRow> = rows.iter().filter(|r| r.node_id == nid).cloned().collect();
+            (nid, grouped)
+        })
+        .collect()
+}
+
+fn render_node_group_json(group: &(String, Vec<NodeRow>)) -> String {
+    let kinds: Vec<String> = group.1.iter().map(render_kind_json).collect();
+    format!(
+        "{{\"node_id\":{},\"kinds\":{}}}",
+        json_escape(&group.0),
+        json_array(&kinds)
+    )
+}
+
+pub fn render_nodes(fmt: OutputFormat, view: NodeView, rows: &[NodeRow]) -> String {
     let text: Vec<String> = rows.iter().map(render_node_text).collect();
-    let json: Vec<String> = rows.iter().map(render_node_json).collect();
+    let json: Vec<String> = match (fmt, view) {
+        (OutputFormat::Json, NodeView::Nodes) => group_node_rows(rows)
+            .iter()
+            .map(render_node_group_json)
+            .collect(),
+        _ => rows.iter().map(render_node_json).collect(),
+    };
     format_lines(fmt, &text, &json)
 }
 

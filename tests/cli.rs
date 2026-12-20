@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 
 const UUID: &str = "00000000-0000-0000-0000-000000000001";
-const HELP_TEXT: &str = "flygraph\ninit\nstore init\nstore clock\nvocab list\nvocab add <kind>\nvocab retire <kind>\nnode record <node_id> <kind>\nnode retire <node_id>\nnode get <node_id>\nnode list\nnode unclaimed\nnode history <node_id>\nedge record <edge_id> <src_node_id> <dst_node_id> <kind>\nedge retire <edge_id> <src_node_id> <dst_node_id>\nedge get <edge_id>\nedge list\nclaim acquire <node_id> <holder>\nclaim retire <claim_id>\nclaim transfer <claim_id> <holder>\nclaim list\nclaim get <node_id>\nclaim history <node_id>\nevent list\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
-const VERSION_TEXT: &str = "flygraph 0.1.1";
+const HELP_TEXT: &str = "flygraph\ninit\nready\nstore init\nstore clock\nvocab list\nvocab add <kind>\nvocab retire <kind>\nnode record <node_id> <kind>\nnode retire <node_id>\nnode get <node_id>\nnode list\nnode unclaimed\nnode ready\nnode history <node_id>\nedge record <edge_id> <src_node_id> <dst_node_id> <kind>\nedge retire <edge_id> <src_node_id> <dst_node_id>\nedge get <edge_id>\nedge list\nclaim acquire <node_id> <holder>\nclaim retire <claim_id>\nclaim transfer <claim_id> <holder>\nclaim list\nclaim get <node_id>\nclaim history <node_id>\nevent list\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
+const VERSION_TEXT: &str = "flygraph 0.2.0";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
@@ -406,6 +406,10 @@ fn argv_token() -> impl Strategy<Value = String> {
         Just("--help".to_string()),
         Just("--version".to_string()),
         Just("init".to_string()),
+        Just("ready".to_string()),
+        Just("--view".to_string()),
+        Just("--depends-on".to_string()),
+        Just("--done-kind".to_string()),
         Just("store".to_string()),
         Just("clock".to_string()),
         Just("vocab".to_string()),
@@ -437,6 +441,15 @@ fn structured_round_trip_argv() -> BoxedStrategy<Vec<String>> {
             "node".to_string()
         ]),
         Just(vec!["node".to_string(), "list".to_string()]),
+        Just(vec!["node".to_string(), "ready".to_string()]),
+        Just(vec!["ready".to_string()]),
+        Just(vec![
+            "node".to_string(),
+            "get".to_string(),
+            "n1".to_string(),
+            "--view".to_string(),
+            "nodes".to_string()
+        ]),
         Just(vec![
             "node".to_string(),
             "get".to_string(),
@@ -498,7 +511,8 @@ proptest! {
 }
 
 const STORE_INIT_HELP: &str = "store init\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
-const NODE_HELP: &str = "node\nrecord <node_id> <kind>\nretire <node_id>\nget <node_id>\nlist\nunclaimed\nhistory <node_id>\n";
+const NODE_HELP: &str = "node\nrecord <node_id> <kind>\nretire <node_id>\nget <node_id>\nlist\nunclaimed\nready\nhistory <node_id>\n";
+const NODE_READY_HELP: &str = "node ready\n--depends-on <edge_kind>\n--done-kind <kind>\n--all-of <kind>\n--none-of <kind>\n--limit <nat> default 4294967295\n--view rows|nodes default rows\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
 const NODE_RECORD_HELP: &str = "node record <node_id> <kind>\n--value <string>\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
 const CLAIM_ACQUIRE_HELP: &str = "claim acquire <node_id> <holder>\n--ttl <i64>\n--expires-at <i64>\n--claim-id <uuid>\nexactly one of --ttl <i64> or --expires-at <i64> is required\n--db <path> default .flygraph/flygraph.db\n--now <i64>\n--format text|json default json\n--help\n-h\n--version\n-V\nhelp\n0 ok\n2 usage\n3 not found\n4 conflict\n5 invariant\n6 storage\n";
 
@@ -527,6 +541,16 @@ fn assert_space_help(dir: &Path) {
     assert_eq!(node.stdout, NODE_HELP);
 }
 
+fn assert_ready_help(dir: &Path) {
+    let ready_help = run_cli(dir, &["ready", "--help"], None, None, None);
+    let node_ready_help = run_cli(dir, &["node", "ready", "--help"], None, None, None);
+    let help_ready = run_cli(dir, &["help", "ready"], None, None, None);
+    assert_eq!(ready_help.exit_code, 0);
+    assert_eq!(ready_help.stdout, NODE_READY_HELP);
+    assert_eq!(ready_help.stdout, node_ready_help.stdout);
+    assert_eq!(ready_help.stdout, help_ready.stdout);
+}
+
 fn assert_leaf_and_init_help(dir: &Path) {
     let leaf = run_cli(dir, &["node", "record", "--help"], None, None, None);
     assert_eq!(leaf.exit_code, 0);
@@ -536,6 +560,7 @@ fn assert_leaf_and_init_help(dir: &Path) {
     assert_eq!(init_help.exit_code, 0);
     assert_eq!(init_help.stdout, STORE_INIT_HELP);
     assert_eq!(init_help.stdout, store_init_help.stdout);
+    assert_ready_help(dir);
     let acquire = run_cli(dir, &["claim", "acquire", "--help"], None, None, None);
     let transfer = run_cli(dir, &["claim", "transfer", "--help"], None, None, None);
     assert_eq!(acquire.exit_code, 0);
@@ -697,7 +722,7 @@ fn nonempty_streams_end_with_newline_and_errors_keep_stdout_empty() {
     assert!(help.stdout.ends_with('\n'));
     assert!(help.stderr.is_empty());
     let version = run_ok(dir.path(), &["--version"]);
-    assert_eq!(version.stdout, "flygraph 0.1.1\n");
+    assert_eq!(version.stdout, "flygraph 0.2.0\n");
     let init = run_ok(dir.path(), &["init"]);
     assert!(init.stdout.ends_with('\n'));
     let err = run_ok(dir.path(), &["store", "clock", "--db", "missing.db"]);
@@ -806,4 +831,113 @@ proptest! {
         let clock_sp = run_ok(dir.path(), &["store", "clock", "--db", &path]);
         prop_assert_eq!(clock_eq.stdout, clock_sp.stdout);
     }
+}
+
+fn seed_ready_workflow(dir: &Path) {
+    assert_eq!(run_ok(dir, &["init"]).exit_code, 0);
+    assert_eq!(run_ok(dir, &["vocab", "add", "check"]).exit_code, 0);
+    assert_eq!(run_ok(dir, &["vocab", "add", "pass"]).exit_code, 0);
+    assert_eq!(run_ok(dir, &["vocab", "add", "depends"]).exit_code, 0);
+    assert_eq!(
+        run_ok(dir, &["node", "record", "step-1", "check"]).exit_code,
+        0
+    );
+    assert_eq!(
+        run_ok(dir, &["node", "record", "step-2", "check"]).exit_code,
+        0
+    );
+    assert_eq!(
+        run_ok(
+            dir,
+            &["edge", "record", "e1", "step-2", "step-1", "depends"]
+        )
+        .exit_code,
+        0
+    );
+}
+
+#[test]
+fn ready_alias_and_view_cover_workflow_and_usage() {
+    let dir = TempDir::new();
+    seed_ready_workflow(dir.path());
+    assert_ready_alias_filters(dir.path());
+    assert_view_output_and_usage(dir.path());
+}
+
+fn assert_ready_alias_filters(dir: &Path) {
+    let ready = run_ok(
+        dir,
+        &[
+            "ready",
+            "--depends-on",
+            "depends",
+            "--done-kind",
+            "pass",
+            "--all-of",
+            "check",
+        ],
+    );
+    let node_ready = run_ok(
+        dir,
+        &[
+            "node",
+            "ready",
+            "--depends-on",
+            "depends",
+            "--done-kind",
+            "pass",
+            "--all-of",
+            "check",
+        ],
+    );
+    assert_eq!(ready.exit_code, 0);
+    assert_eq!(ready.stdout, node_ready.stdout);
+    assert!(ready.stdout.contains("step-1"));
+    assert!(!ready.stdout.contains("step-2"));
+    assert_eq!(
+        run_ok(dir, &["node", "record", "step-1", "pass"]).exit_code,
+        0
+    );
+    let after = run_ok(
+        dir,
+        &[
+            "node",
+            "ready",
+            "--depends-on",
+            "depends",
+            "--done-kind",
+            "pass",
+            "--all-of",
+            "check",
+            "--none-of",
+            "pass",
+        ],
+    );
+    assert_eq!(after.exit_code, 0);
+    assert!(after.stdout.contains("step-2"));
+}
+
+fn assert_view_output_and_usage(dir: &Path) {
+    let grouped = run_ok(dir, &["node", "get", "step-1", "--view", "nodes"]);
+    assert_eq!(grouped.exit_code, 0);
+    assert!(grouped.stdout.contains("\"kinds\":["));
+    assert!(grouped.stdout.contains("\"node_id\":\"step-1\""));
+    let bad_view = run_ok(dir, &["node", "list", "--view", "tree"]);
+    assert_eq!(bad_view.exit_code, 2);
+    assert_eq!(
+        bad_view.stderr,
+        json_error("USAGE", 2, "invalid value for flag: --view")
+    );
+    let history_view = run_ok(dir, &["node", "history", "step-1", "--view", "nodes"]);
+    assert_eq!(history_view.exit_code, 2);
+    assert_eq!(
+        history_view.stderr,
+        json_error("USAGE", 2, "flag not allowed: --view")
+    );
+    let text = run_ok(
+        dir,
+        &["node", "list", "--view", "nodes", "--format", "text"],
+    );
+    let rows = run_ok(dir, &["node", "list", "--format", "text"]);
+    assert_eq!(text.stdout, rows.stdout);
 }

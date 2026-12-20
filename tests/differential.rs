@@ -77,7 +77,7 @@ fn lean_trace_init_and_command_sequence() {
     assert_eq!(outputs[2].stdout, nl("{\"event_id\":3}"));
     assert_eq!(outputs[3].exit_code, 0);
     assert!(outputs[3].stdout.contains("n1"));
-    assert_eq!(outputs[4].stdout, nl("flygraph 0.1.1"));
+    assert_eq!(outputs[4].stdout, nl("flygraph 0.2.0"));
 }
 
 #[test]
@@ -187,7 +187,7 @@ fn lean_trace_corrupt_message_with_separator_then_version() {
     assert_eq!(outputs[0].exit_code, 6);
     assert_eq!(outputs[0].stderr, json_error("STORAGE", 6, "---"));
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, nl("flygraph 0.1.1"));
+    assert_eq!(outputs[1].stdout, nl("flygraph 0.2.0"));
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn lean_trace_init_db_separator_then_version() {
     assert_eq!(outputs[0].exit_code, 0);
     assert_eq!(outputs[0].stdout, nl("{\"path\":\"---\"}"));
     assert_eq!(outputs[1].exit_code, 0);
-    assert_eq!(outputs[1].stdout, nl("flygraph 0.1.1"));
+    assert_eq!(outputs[1].stdout, nl("flygraph 0.2.0"));
 }
 
 #[test]
@@ -982,6 +982,40 @@ fn structured_node_argv() -> BoxedStrategy<Vec<String>> {
             ]
         }),
         Just(vec!["node".to_string(), "unclaimed".to_string()]),
+        Just(vec!["node".to_string(), "ready".to_string()]),
+        Just(vec!["ready".to_string()]),
+        shared_kind().prop_map(|k| {
+            vec![
+                "node".to_string(),
+                "ready".to_string(),
+                "--depends-on".to_string(),
+                k,
+            ]
+        }),
+        (shared_kind(), shared_kind()).prop_map(|(d, k)| {
+            vec![
+                "ready".to_string(),
+                "--depends-on".to_string(),
+                d,
+                "--done-kind".to_string(),
+                k,
+            ]
+        }),
+        Just(vec![
+            "node".to_string(),
+            "list".to_string(),
+            "--view".to_string(),
+            "nodes".to_string()
+        ]),
+        shared_node().prop_map(|n| {
+            vec![
+                "node".to_string(),
+                "get".to_string(),
+                n,
+                "--view".to_string(),
+                "nodes".to_string(),
+            ]
+        }),
         shared_node().prop_map(|n| vec!["node".to_string(), "history".to_string(), n]),
         Just(vec![
             "node".to_string(),
@@ -1383,7 +1417,7 @@ fn assert_ergonomic_outputs(outputs: &[CliTraceOutput]) {
     assert_eq!(outputs[3].exit_code, 0);
     assert_eq!(outputs[4].exit_code, 0);
     assert!(outputs[5].stdout.contains("\n-h\n"));
-    assert_eq!(outputs[6].stdout, nl("flygraph 0.1.1"));
+    assert_eq!(outputs[6].stdout, nl("flygraph 0.2.0"));
     assert!(
         outputs[7]
             .stdout
@@ -1423,4 +1457,167 @@ proptest! {
         );
         prop_assert_eq!(spaced, equals);
     }
+}
+
+fn ready_setup_commands() -> Vec<CliCommand> {
+    vec![
+        cmd(2, Some("graph.db"), &["vocab", "add", "check"]),
+        cmd(3, Some("graph.db"), &["vocab", "add", "pass"]),
+        cmd(4, Some("graph.db"), &["vocab", "add", "depends"]),
+        cmd(5, Some("graph.db"), &["node", "record", "a", "check"]),
+        cmd(6, Some("graph.db"), &["node", "record", "b", "check"]),
+        cmd(7, Some("graph.db"), &["node", "record", "c", "check"]),
+        cmd(
+            8,
+            Some("graph.db"),
+            &["edge", "record", "e1", "b", "a", "depends"],
+        ),
+        cmd(
+            9,
+            Some("graph.db"),
+            &["edge", "record", "e2", "a", "a", "depends"],
+        ),
+    ]
+}
+
+#[test]
+fn lean_trace_ready_alias_cycles_limit_and_view() {
+    let mut commands = ready_setup_commands();
+    commands.extend(ready_query_commands());
+    let outputs = run_ok(&[StoreSetup::Init("graph.db".into(), 1)], &commands);
+    assert_ready_trace_outputs(&outputs);
+}
+
+fn ready_query_commands() -> Vec<CliCommand> {
+    vec![
+        cmd(
+            10,
+            Some("graph.db"),
+            &[
+                "node",
+                "ready",
+                "--depends-on",
+                "depends",
+                "--done-kind",
+                "pass",
+            ],
+        ),
+        cmd(
+            11,
+            Some("graph.db"),
+            &["ready", "--depends-on", "depends", "--done-kind", "pass"],
+        ),
+        cmd(12, Some("graph.db"), &["node", "record", "a", "pass"]),
+        cmd(
+            13,
+            Some("graph.db"),
+            &[
+                "node",
+                "ready",
+                "--depends-on",
+                "depends",
+                "--done-kind",
+                "pass",
+                "--limit",
+                "1",
+            ],
+        ),
+        cmd(
+            14,
+            Some("graph.db"),
+            &["edge", "record", "e3", "b", "c", "depends"],
+        ),
+        cmd(
+            15,
+            Some("graph.db"),
+            &["edge", "record", "e4", "c", "b", "depends"],
+        ),
+        cmd(
+            16,
+            Some("graph.db"),
+            &[
+                "node",
+                "ready",
+                "--depends-on",
+                "depends",
+                "--done-kind",
+                "pass",
+            ],
+        ),
+        cmd(17, Some("graph.db"), &["node", "retire", "a"]),
+        cmd(
+            18,
+            Some("graph.db"),
+            &[
+                "node",
+                "ready",
+                "--depends-on",
+                "depends",
+                "--done-kind",
+                "pass",
+            ],
+        ),
+        cmd(
+            19,
+            Some("graph.db"),
+            &["node", "get", "b", "--view", "nodes"],
+        ),
+        cmd(
+            20,
+            Some("graph.db"),
+            &["node", "list", "--view", "nodes", "--format", "text"],
+        ),
+        cmd(
+            21,
+            Some("graph.db"),
+            &["node", "history", "b", "--view", "nodes"],
+        ),
+        cmd(22, Some("graph.db"), &["node", "list", "--view", "tree"]),
+        cmd(23, None, &["ready", "--help"]),
+        cmd(24, None, &["--version"]),
+    ]
+}
+
+fn assert_ready_trace_outputs(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[8].exit_code, 0);
+    assert_eq!(outputs[8].stdout, outputs[9].stdout);
+    assert!(outputs[8].stdout.contains("\"node_id\":\"c\""));
+    assert!(!outputs[8].stdout.contains("\"node_id\":\"a\""));
+    assert!(!outputs[8].stdout.contains("\"node_id\":\"b\""));
+    assert_eq!(outputs[11].exit_code, 0);
+    assert!(outputs[11].stdout.contains("\"node_id\":\"a\""));
+    assert!(!outputs[11].stdout.contains("\"node_id\":\"b\""));
+    assert_ready_cycle_and_view(outputs);
+}
+
+fn assert_ready_cycle_and_view(outputs: &[CliTraceOutput]) {
+    assert_ready_cycle_outputs(outputs);
+    assert_view_trace_outputs(outputs);
+}
+
+fn assert_ready_cycle_outputs(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[14].exit_code, 0);
+    assert!(!outputs[14].stdout.contains("\"node_id\":\"b\""));
+    assert!(!outputs[14].stdout.contains("\"node_id\":\"c\""));
+    assert_eq!(outputs[16].exit_code, 0);
+    assert!(!outputs[16].stdout.contains("\"node_id\":\"b\""));
+    assert!(!outputs[16].stdout.contains("\"node_id\":\"c\""));
+}
+
+fn assert_view_trace_outputs(outputs: &[CliTraceOutput]) {
+    assert_eq!(outputs[17].exit_code, 0);
+    assert!(outputs[17].stdout.contains("\"kinds\":["));
+    assert_eq!(outputs[19].exit_code, 2);
+    assert_eq!(
+        outputs[19].stderr,
+        json_error("USAGE", 2, "flag not allowed: --view")
+    );
+    assert_eq!(outputs[20].exit_code, 2);
+    assert_eq!(
+        outputs[20].stderr,
+        json_error("USAGE", 2, "invalid value for flag: --view")
+    );
+    assert_eq!(outputs[21].exit_code, 0);
+    assert!(outputs[21].stdout.starts_with("node ready\n"));
+    assert_eq!(outputs[22].stdout, nl("flygraph 0.2.0"));
 }
