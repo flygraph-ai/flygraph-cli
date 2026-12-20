@@ -192,6 +192,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -202,6 +204,11 @@ jobs:
           cd dist
           sha256sum flygraph-*.tar.gz flygraph-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Attest release archives
+        if: github.event_name == 'release'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: dist/SHA256SUMS.txt
       - name: Upload SHA256SUMS.txt
         uses: actions/upload-artifact@v7
         with:
@@ -264,3 +271,98 @@ jobs:
             fi
             exit 1
           fi
+  update-homebrew:
+    needs: [release]
+    if: github.event_name == 'release' && github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - name: Detect Homebrew tap token
+        id: token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            printf 'HOMEBREW_TAP_TOKEN is empty; skipping Homebrew tap update\n'
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download SHA256SUMS
+        if: steps.token.outputs.present == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: SHA256SUMS
+          path: sums
+      - name: Render Homebrew formula
+        if: steps.token.outputs.present == 'true'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python3 .github/render_formula.py "$RELEASE_TAG" sums/SHA256SUMS.txt tap/Formula/flygraph.rb
+      - name: Verify rendered formula
+        if: steps.token.outputs.present == 'true'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - "$RELEASE_TAG" <<'PY'
+          import pathlib
+          import sys
+
+          tag = sys.argv[1]
+          formula = pathlib.Path("tap/Formula/flygraph.rb").read_text(encoding="utf-8")
+          sums = pathlib.Path("sums/SHA256SUMS.txt").read_text(encoding="utf-8")
+          targets = (
+              "aarch64-apple-darwin",
+              "x86_64-apple-darwin",
+              "x86_64-unknown-linux-gnu",
+              "aarch64-unknown-linux-gnu",
+          )
+          hashes = {}
+          for raw in sums.splitlines():
+              parts = raw.split()
+              if len(parts) < 2:
+                  continue
+              name = parts[1][1:] if parts[1].startswith("*") else parts[1]
+              hashes[name] = parts[0]
+          missing = []
+          for target in targets:
+              asset = "flygraph-" + tag + "-" + target + ".tar.gz"
+              url = (
+                  "https://github.com/flygraph-ai/flygraph-cli/releases/download/"
+                  + tag
+                  + "/"
+                  + asset
+              )
+              digest = hashes.get(asset)
+              if url not in formula:
+                  missing.append(url)
+              if not digest or digest not in formula:
+                  missing.append(asset)
+          if missing:
+              sys.stderr.write("rendered formula is missing " + ", ".join(missing) + "\n")
+              raise SystemExit(1)
+          PY
+      - name: Update Homebrew tap
+        if: steps.token.outputs.present == 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/flygraph-ai/homebrew-tap.git" homebrew-tap
+          mkdir -p homebrew-tap/Formula
+          cp tap/Formula/flygraph.rb homebrew-tap/Formula/flygraph.rb
+          cd homebrew-tap
+          git add Formula/flygraph.rb
+          if git diff --cached --quiet; then
+            printf 'Homebrew formula already matches %s\n' "$RELEASE_TAG"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update flygraph to $RELEASE_TAG"
+          git push origin HEAD:main

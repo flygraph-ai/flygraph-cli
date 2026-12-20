@@ -2,13 +2,25 @@
 set -eu
 
 repo="flygraph-ai/flygraph-cli"
-install_dir="${FLYGRAPH_INSTALL_DIR:-$HOME/.local/bin}"
 version="${FLYGRAPH_VERSION:-}"
 
 fail() {
   printf 'flygraph install: %s\n' "$1" >&2
   exit 1
 }
+
+if [ -z "${FLYGRAPH_INSTALL_DIR:-}" ]; then
+  if [ -z "${HOME:-}" ]; then
+    fail "HOME is unset and FLYGRAPH_INSTALL_DIR is not set"
+  fi
+  install_dir="$HOME/.local/bin"
+else
+  install_dir="$FLYGRAPH_INSTALL_DIR"
+fi
+
+if [ -d "$install_dir/flygraph" ]; then
+  fail "$install_dir/flygraph is a directory"
+fi
 
 need() {
   command -v "$1" >/dev/null 2>&1 || fail "requires $1"
